@@ -8,10 +8,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 
 sys.dont_write_bytecode = True
 import package_release as release
+import verify_release_install as install
 
 
 class ReleasePackagingTests(unittest.TestCase):
@@ -207,6 +209,70 @@ class ReleasePackagingTests(unittest.TestCase):
         )
         self.assertEqual(dict(line.split("=", 1) for line in result.stdout.splitlines()), self.metadata())
         self.assertEqual(result.stderr, "")
+
+    def test_installer_local_transport_rejects_wrong_upstream_origin(self):
+        repository = "https://github.com/Dicklesworthstone/beads_viewer_rust"
+        template = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+        self.assertEqual(
+            install.local_url(template, repository, "http://127.0.0.1:12345"),
+            "http://127.0.0.1:12345/Dicklesworthstone/beads_viewer_rust/releases/download/"
+            "v{ version }/{ name }-{ version }-{ target }.tar.gz",
+        )
+        for origin in ("https://github.invalid", "http://github.com", "https://github.com:444"):
+            with self.subTest(origin=origin), self.assertRaisesRegex(release.ReleaseError, "HTTPS origin"):
+                install.local_url(
+                    template.replace("{ repo }", origin + "/Dicklesworthstone/beads_viewer_rust"),
+                    repository, "http://127.0.0.1:12345",
+                )
+
+    def test_current_installer_metadata_preserves_tagged_manifest(self):
+        manifest_text = '''[package]
+name = "beads_viewer_rust"
+version = "0.4.1"
+edition = "2024"
+repository = "https://github.com/Dicklesworthstone/beads_viewer_rust"
+[package.metadata.unrelated]
+setting = "preserve me"
+[package.metadata.binstall]
+pkg-url = "https://github.com/old/release"
+[features]
+default = ["dashboard"]
+dashboard = []
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+[[bin]]
+name = "bvr"
+path = "src/main.rs"
+[[bin]]
+name = "bvr-helper"
+path = "src/bin/helper.rs"
+required-features = ["dashboard"]
+'''
+        (self.source / "Cargo.toml").write_text(manifest_text, encoding="utf-8")
+        (self.source / "src" / "bin").mkdir(parents=True)
+        for path in ("src/main.rs", "src/bin/helper.rs"):
+            (self.source / path).write_text("fn main() {}\n", encoding="utf-8")
+        original = tomllib.loads(manifest_text)
+        current_metadata = {
+            "pkg-url": install.DEFAULT_URL,
+            "bin-dir": "{ name }-{ version }-{ target }/{ bin }{ binary-ext }",
+            "pkg-fmt": "tgz",
+        }
+        directory = self.root / "installer-manifest"
+        directory.mkdir()
+        path = install.current_manifest(directory, self.source, current_metadata)
+        actual = tomllib.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(actual["package"]["version"], "0.4.1")
+        self.assertEqual(actual["package"]["name"], original["package"]["name"])
+        self.assertEqual(actual["package"]["repository"], original["package"]["repository"])
+        self.assertEqual(actual["bin"], original["bin"])
+        self.assertEqual(actual["features"], original["features"])
+        self.assertEqual(actual["dependencies"], original["dependencies"])
+        self.assertEqual(actual["package"]["metadata"]["unrelated"], {"setting": "preserve me"})
+        self.assertEqual(actual["package"]["metadata"]["binstall"], current_metadata)
+        self.assertEqual(tomllib.loads((self.source / "Cargo.toml").read_text()), original)
+        for binary in original["bin"]:
+            self.assertTrue((directory / binary["path"]).is_file())
 
 
 if __name__ == "__main__":

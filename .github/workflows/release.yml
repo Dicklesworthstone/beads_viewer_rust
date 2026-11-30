@@ -120,6 +120,23 @@ jobs:
                 test -s "/tmp/pages/$asset"
               done
             '
+      - name: Verify installation with cargo-binstall
+        env:
+          RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
+          BINSTALL_URL: https://github.com/cargo-bins/cargo-binstall/releases/download/v1.29.0/cargo-binstall-x86_64-unknown-linux-musl.tgz
+          BINSTALL_SHA256: c8e8f2b51819b8b58603d38419898a610b9e571182a3344afe5e728004c62609
+        run: |
+          binstall_dir="$RUNNER_TEMP/bvr-binstall"
+          mkdir -p "$binstall_dir"
+          curl --fail --location --retry 3 --proto '=https' --tlsv1.2 \
+            --user-agent 'beads_viewer_rust-agent (+https://github.com/Dicklesworthstone/beads_viewer_rust)' \
+            --output "$binstall_dir/cargo-binstall.tgz" "$BINSTALL_URL"
+          printf '%s  %s\n' "$BINSTALL_SHA256" "$binstall_dir/cargo-binstall.tgz" | sha256sum --check
+          tar -xzf "$binstall_dir/cargo-binstall.tgz" -C "$binstall_dir" cargo-binstall
+          python3 scripts/verify_release_install.py \
+            --binstall "$binstall_dir/cargo-binstall" \
+            --source release-src --tag "$RELEASE_TAG" --target "$RELEASE_TARGET" \
+            --dist dist --metadata-manifest Cargo.toml
       - name: Save verified release files
         uses: actions/upload-artifact@v4
         with:

@@ -22,6 +22,9 @@ Binary name: **`bvr`**
   `cargo-binstall` compatible layout, and installation instructions for offline
   containers. Tag-triggered builds and manual backfills verify the packaged
   executable and dashboard export before attaching assets to GitHub releases.
+- Require successful `cargo-binstall` installation of the produced archive before
+  publication, including the existing tagged manifest and current installer
+  metadata, with source compilation and third-party fallback disabled.
 
 ## [v0.5.0] -- 2026-11-22
 

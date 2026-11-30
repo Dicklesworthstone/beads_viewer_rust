@@ -1543,6 +1543,14 @@ container with networking disabled. Archive permissions, ownership, and
 timestamps are normalized. The verified tarball and checksum are retained as
 the `linux-release` Actions artifact as well as attached to the GitHub release.
 
+Publication also requires actual `cargo-binstall` installations of the generated
+archive, using both the tagged crate manifest and the current installer metadata.
+The check serves the archive locally at its exact release path, disables source
+compilation and third-party fallback, verifies the installed executable's bytes,
+and runs it. This exercises installation before a public release exists, including
+older tags whose published manifests have no `binstall` metadata. The installer
+itself is pinned to a version and SHA-256 digest.
+
 To package an existing tag such as v0.5.0, run **Actions → Release Linux binaries
 → Run workflow**, select `main`, and enter the tag. Leave `publish` unchecked
 to build and verify downloadable Actions artifacts without changing a release.
