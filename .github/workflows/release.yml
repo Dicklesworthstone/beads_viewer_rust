@@ -76,8 +76,8 @@ jobs:
         env:
           SOURCE_DATE_EPOCH: ${{ steps.metadata.outputs.source_date_epoch }}
           RUSTUP_TOOLCHAIN: ${{ steps.metadata.outputs.toolchain }}
+          # Use musl-gcc for C dependencies; Rust's default linker handles static PIE.
           CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --locked --bin bvr --target "$RELEASE_TARGET"
       - name: Package the binary and checksum
         env:
