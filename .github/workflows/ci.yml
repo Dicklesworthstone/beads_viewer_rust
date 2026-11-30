@@ -10,6 +10,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  packaging:
+    name: Release Packaging Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test release archives and validation failures
+        run: python3 scripts/test_package_release.py
+
   check:
     name: Check & Lint
     runs-on: ubuntu-latest
@@ -158,7 +166,7 @@ jobs:
   build:
     name: Release Build
     runs-on: ubuntu-latest
-    needs: [unit, conformance, e2e, viewer]
+    needs: [unit, conformance, e2e, viewer, packaging]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly

@@ -26,6 +26,13 @@ exclude = [
     "target-*/",
 ]
 
+# Keep release assets discoverable without compiling. The layout also follows
+# cargo-binstall's defaults for previously published crate versions.
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
 # The package was originally published on crates.io under `bvr`, but the short
 # name was already taken by an unrelated crate (Avarel's bvr). Publish under
 # the longer canonical name and keep `bvr` as both the lib name (so internal
