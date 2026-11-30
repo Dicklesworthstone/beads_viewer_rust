@@ -29,6 +29,8 @@ JSONL / workspace config / git history
 cargo install --git https://github.com/Dicklesworthstone/beads_viewer_rust.git beads_viewer_rust
 ```
 
+For Linux x86-64 machines without Rust, use the [prebuilt release archive](#linux-x86-64-release-archive-no-rust-required).
+
 ## TL;DR
 
 **The Problem:** issue backlogs are easy to store but hard to prioritize. Once dependencies, blockers, stale work, cross-label bottlenecks, workspace layouts, and git history enter the picture, manual sorting or ad-hoc `jq` scripts stop being trustworthy.
@@ -259,6 +261,59 @@ If you have ever asked "why is this weird-looking issue ranked so high?", the an
 
 ## Installation
 
+### Linux x86-64 release archive (no Rust required)
+
+The release workflow builds a static `x86_64-unknown-linux-musl` executable,
+including bundled SQLite and the dashboard assets. It runs on both glibc-based
+Linux distributions (including Debian containers) and musl-based distributions
+without installing Rust or shared libraries.
+
+Choose a version with attached binaries on the
+[Releases page](https://github.com/Dicklesworthstone/beads_viewer_rust/releases).
+Each packaged release has these two assets:
+
+```text
+beads_viewer_rust-<version>-x86_64-unknown-linux-musl.tar.gz
+beads_viewer_rust-<version>-x86_64-unknown-linux-musl.tar.gz.sha256
+```
+
+The archive contains `bvr`, `LICENSE`, and `README.md` inside a directory with
+the same name as the archive, without `.tar.gz`. Download and verify the archive
+before installing it; this example uses v0.5.0:
+
+```bash
+(
+  set -eu
+  version=0.5.0
+  target=x86_64-unknown-linux-musl
+  package="beads_viewer_rust-$version-$target"
+  base_url="https://github.com/Dicklesworthstone/beads_viewer_rust/releases/download/v$version"
+  user_agent='beads_viewer_rust-install (+https://github.com/Dicklesworthstone/beads_viewer_rust)'
+  curl --fail --location --user-agent "$user_agent" --remote-name "$base_url/$package.tar.gz"
+  curl --fail --location --user-agent "$user_agent" --remote-name "$base_url/$package.tar.gz.sha256"
+  sha256sum --check "$package.tar.gz.sha256"
+  tar -xzf "$package.tar.gz"
+  install -Dm755 "$package/bvr" "$HOME/.local/bin/bvr"
+  "$HOME/.local/bin/bvr" --version
+)
+```
+
+Add `~/.local/bin` to your `PATH` if it is not already there. For an offline
+container, download and verify the archive during image preparation, then copy
+the extracted `bvr` into the runtime image. Running `bvr --export-pages` needs
+neither a compiler nor network access.
+
+The asset names and directory layout also support
+[cargo-binstall](https://github.com/cargo-bins/cargo-binstall). On Linux x86-64,
+to install only from upstream release binaries, without falling back to compilation:
+
+```bash
+cargo binstall beads_viewer_rust --version 0.5.0 --strategies crate-meta-data
+```
+
+Older releases may not yet have assets. Maintainers can backfill an existing tag
+using the [release workflow](#release-packaging).
+
 ### 1. Install from GitHub with Cargo
 
 ```bash
@@ -296,6 +351,9 @@ bvr upgrade --dry-run  # show what would be installed without changing anything
 ```
 
 `bvr upgrade` resolves the latest version from crates.io (falling back to GitHub releases/tags) and reinstalls through cargo, so it works for any cargo-based install above. It requires the Rust toolchain to be present — the same prerequisite as installing in the first place.
+
+For an archive installation without Rust, upgrade by downloading, verifying, and
+installing the newer release archive using the same steps above.
 
 Installation requires an explicit `y` or `yes` answer in an interactive terminal. For scripts or other non-interactive use, pass `--yes` (or `-y`); piped input cannot approve an upgrade. `--dry-run` never runs the installer. The legacy `--update` and `--update-dry-run` aliases follow the same rules, and update commands cannot be combined with robot, export, or other unrelated actions.
 
@@ -1406,7 +1464,7 @@ These are not promises; they are plausible directions that fit the design of the
 ### What `bvr` does not do perfectly yet
 
 - **Legacy TUI parity is still in progress.** The TUI is functional and much broader than a toy interface, but the project is still actively refining operator workflows relative to legacy `bv`.
-- **Distribution is still Cargo-centric.** The repo does not currently ship a dedicated curl installer, Homebrew formula, or packaged release manager workflow in this README.
+- **Prebuilt releases currently target Linux x86-64.** Other platforms can build with Cargo; there is no dedicated curl installer or Homebrew formula.
 - **Some surfaces are newer than the older README era.** Search, correlation feedback, drift, file intel, and some label flows are current capabilities, but they are evolving quickly.
 - **This is a CLI/TUI/dashboard tool, not a hosted service.** You bring the `.beads` data, git history, and deployment target.
 
@@ -1455,7 +1513,9 @@ Yes. JSON remains the default. TOON is there for more compact agent-facing outpu
 
 ### Build metadata
 
-`build.rs` embeds build timestamp, target triple, and rustc metadata via `vergen-gix`.
+`build.rs` embeds the build timestamp, target triple, and rustc version using the
+standard library. Release builds set `SOURCE_DATE_EPOCH` to the tagged commit's
+timestamp so rebuilding does not insert the current wall-clock time.
 
 ### CI
 
@@ -1467,6 +1527,54 @@ GitHub Actions currently runs:
 - e2e and integration suites
 - benchmark smoke
 - release build artifact creation
+- release packaging regression tests
+
+### Release packaging
+
+`.github/workflows/release.yml` builds Linux x86-64 archives when a `v*` version
+tag is pushed. The tag must exactly match `v` plus the version in that tag's
+`Cargo.toml`. It uses the tagged source's pinned Rust toolchain, `Cargo.lock`,
+and release profile, with the musl C compiler for bundled SQLite.
+
+Before publishing, the workflow verifies the archive checksum, executable
+version and target, and absence of dynamic library requirements. It then runs
+the extracted binary's robot triage and dashboard export in a Debian trixie
+container with networking disabled. Archive permissions, ownership, and
+timestamps are normalized. The verified tarball and checksum are retained as
+the `linux-release` Actions artifact as well as attached to the GitHub release.
+
+To package an existing tag such as v0.5.0, run **Actions → Release Linux binaries
+→ Run workflow**, select `main`, and enter the tag. Leave `publish` unchecked
+to build and verify downloadable Actions artifacts without changing a release.
+Check `publish` to attach the verified assets. The equivalent CLI commands are:
+
+```bash
+# Build and verify only.
+gh workflow run release.yml --ref main -f tag=v0.5.0 -F publish=false
+
+# Build, verify, and attach the assets to the v0.5.0 release.
+gh workflow run release.yml --ref main -f tag=v0.5.0 -F publish=true
+```
+
+Backfills use the packaging helpers from the selected workflow revision and a
+separate checkout of the exact requested tag, so tags predating the workflow
+can be packaged. A tag that moves between the build and publication is rejected.
+New releases receive their assets while still drafts and are published only
+after upload succeeds; an existing draft is also published when `publish` is
+enabled. Existing published release notes and publication state are preserved.
+Published immutable releases cannot receive new assets.
+
+Reruns reuse byte-identical assets and fail if an existing asset differs; they
+never replace a published binary or checksum. Only the publication job has
+`contents: write` permission.
+
+The packaging helper can also be tested without Rust or network access:
+
+```bash
+python3 scripts/test_package_release.py
+```
+
+It uses Python 3.11+ and the standard library; no Python packages are required.
 
 ## About Contributions
 

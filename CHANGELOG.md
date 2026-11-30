@@ -12,6 +12,17 @@ Binary name: **`bvr`**
 
 ---
 
+## Unreleased
+
+### Distribution
+
+- Add Linux x86-64 release packaging for
+  [#39](https://github.com/Dicklesworthstone/beads_viewer_rust/issues/39): static
+  musl binaries in versioned `.tar.gz` archives with SHA-256 sidecars, a
+  `cargo-binstall` compatible layout, and installation instructions for offline
+  containers. Tag-triggered builds and manual backfills verify the packaged
+  executable and dashboard export before attaching assets to GitHub releases.
+
 ## [v0.5.0] -- 2026-11-22
 
 Custom tracker status support, graph and planning accuracy/scalability fixes,

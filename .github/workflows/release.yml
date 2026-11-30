@@ -1,0 +1,195 @@
+name: Release Linux binaries
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to package (for example, v0.5.0)"
+        required: true
+        type: string
+      publish:
+        description: "Attach the verified files to the GitHub release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  package:
+    name: Build and verify Linux x86-64 package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.metadata.outputs.tag }}
+      archive: ${{ steps.metadata.outputs.archive }}
+      commit: ${{ steps.metadata.outputs.commit }}
+    steps:
+      # Keep the helpers from this workflow revision, including when backfilling
+      # a historical tag that predates the packaging scripts.
+      - name: Check out packaging helpers
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test packaging helpers
+        run: python3 scripts/test_package_release.py
+      - name: Check out the exact release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          path: release-src
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate tag and derive build metadata
+        id: metadata
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python3 scripts/package_release.py metadata \
+            --source release-src --tag "$RELEASE_TAG" --target "$RELEASE_TARGET" \
+            >> "$GITHUB_OUTPUT"
+      - name: Install the tagged source's Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.metadata.outputs.toolchain }}
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: release-src -> target
+          key: release-x86_64-unknown-linux-musl
+      - name: Install the musl C compiler for bundled SQLite
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y musl-tools
+      - name: Build the locked release
+        working-directory: release-src
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.metadata.outputs.source_date_epoch }}
+          RUSTUP_TOOLCHAIN: ${{ steps.metadata.outputs.toolchain }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --locked --bin bvr --target "$RELEASE_TARGET"
+      - name: Package the binary and checksum
+        env:
+          RELEASE_TAG: ${{ steps.metadata.outputs.tag }}
+        run: |
+          python3 scripts/package_release.py package \
+            --source release-src --tag "$RELEASE_TAG" --target "$RELEASE_TARGET" \
+            --output dist
+      - name: Verify the extracted static executable
+        env:
+          ARCHIVE: ${{ steps.metadata.outputs.archive }}
+        run: |
+          (cd dist && sha256sum --check "$ARCHIVE.sha256")
+          mkdir -p "$RUNNER_TEMP/bvr-release-smoke"
+          tar -xzf "dist/$ARCHIVE" -C "$RUNNER_TEMP/bvr-release-smoke"
+          binary="$RUNNER_TEMP/bvr-release-smoke/${ARCHIVE%.tar.gz}/bvr"
+          test -x "$binary"
+          readelf --program-headers "$binary" > "$RUNNER_TEMP/bvr-program-headers.txt"
+          readelf --dynamic "$binary" > "$RUNNER_TEMP/bvr-dynamic.txt"
+          if grep -q 'INTERP' "$RUNNER_TEMP/bvr-program-headers.txt" || \
+             grep -q '(NEEDED)' "$RUNNER_TEMP/bvr-dynamic.txt"; then
+            echo 'The musl release must not require a dynamic loader or shared libraries.' >&2
+            exit 1
+          fi
+      - name: Smoke test dashboard export without network or a compiler
+        env:
+          ARCHIVE: ${{ steps.metadata.outputs.archive }}
+        run: |
+          docker pull debian:trixie-slim
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /tmp:rw,mode=1777 \
+            --mount "type=bind,source=$RUNNER_TEMP/bvr-release-smoke/${ARCHIVE%.tar.gz},target=/opt/bvr,readonly" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/release-src/tests/testdata/minimal.jsonl,target=/data/beads.jsonl,readonly" \
+            debian:trixie-slim sh -eu -c '
+              /opt/bvr/bvr --version
+              /opt/bvr/bvr --beads-file /data/beads.jsonl --robot-triage > /tmp/triage.json
+              test -s /tmp/triage.json
+              /opt/bvr/bvr --beads-file /data/beads.jsonl --export-pages /tmp/pages
+              for asset in index.html beads.sqlite3 viewer.js vendor/sql-wasm.wasm; do
+                test -s "/tmp/pages/$asset"
+              done
+            '
+      - name: Save verified release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            dist/${{ steps.metadata.outputs.archive }}
+            dist/${{ steps.metadata.outputs.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Attach verified files to the release
+    needs: package
+    if: github.event_name == 'push' || inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.package.outputs.tag }}
+      RELEASE_COMMIT: ${{ needs.package.outputs.commit }}
+      ARCHIVE: ${{ needs.package.outputs.archive }}
+    steps:
+      - name: Check that the tag still identifies the built commit
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.package.outputs.tag }}
+          persist-credentials: false
+      - name: Verify the tag has not moved
+        run: test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: dist
+      - name: Verify transferred files
+        working-directory: dist
+        run: sha256sum --check "$ARCHIVE.sha256"
+      - name: Upload without replacing published assets
+        run: |
+          release_json="$RUNNER_TEMP/bvr-release.json"
+          if ! gh release view "$RELEASE_TAG" --json isDraft,assets > "$release_json"; then
+            options=(--draft --verify-tag --title "$RELEASE_TAG" --generate-notes)
+            # A hyphen before any build metadata marks a SemVer prerelease.
+            if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" "${options[@]}"
+            gh release view "$RELEASE_TAG" --json isDraft,assets > "$release_json"
+          fi
+
+          mkdir -p "$RUNNER_TEMP/bvr-existing-assets"
+          missing=()
+          for asset in "$ARCHIVE" "$ARCHIVE.sha256"; do
+            if jq -e --arg name "$asset" '.assets | any(.name == $name)' "$release_json" > /dev/null; then
+              gh release download "$RELEASE_TAG" --pattern "$asset" --dir "$RUNNER_TEMP/bvr-existing-assets"
+              if ! cmp -s "dist/$asset" "$RUNNER_TEMP/bvr-existing-assets/$asset"; then
+                echo "Refusing to replace a different existing release asset: $asset" >&2
+                exit 1
+              fi
+            else
+              missing+=("dist/$asset")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$RELEASE_TAG" "${missing[@]}"
+          fi
+          # Attach everything while a new release is still a draft so this also
+          # works with immutable releases. Existing published notes/state stay intact.
+          if jq -e '.isDraft' "$release_json" > /dev/null; then
+            gh release edit "$RELEASE_TAG" --draft=false
+          fi
