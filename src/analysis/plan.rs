@@ -55,8 +55,16 @@ pub fn compute_execution_plan(
     graph: &IssueGraph,
     score_by_id: &HashMap<String, f64>,
 ) -> ExecutionPlan {
+    compute_execution_plan_at(graph, score_by_id, chrono::Utc::now())
+}
+
+pub fn compute_execution_plan_at(
+    graph: &IssueGraph,
+    score_by_id: &HashMap<String, f64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> ExecutionPlan {
     let components = graph.connected_open_components();
-    let actionable: HashSet<String> = graph.actionable_ids().into_iter().collect();
+    let actionable: HashSet<String> = graph.actionable_ids_at(now).into_iter().collect();
 
     let mut tracks = Vec::<ExecutionTrack>::new();
     let mut track_number: usize = 0;
@@ -72,16 +80,7 @@ pub fn compute_execution_plan(
                 continue;
             };
 
-            let mut unblocks = graph
-                .dependents(issue_id)
-                .into_iter()
-                .filter(|dependent_id| {
-                    graph
-                        .issue(dependent_id)
-                        .is_some_and(crate::model::Issue::is_open_like)
-                })
-                .collect::<Vec<_>>();
-            unblocks.sort();
+            let unblocks = graph.plan_unblocks_after_closing_at(issue_id, &actionable, now);
 
             items.push(ExecutionItem {
                 id: issue.id.clone(),
@@ -124,6 +123,11 @@ pub fn compute_execution_plan(
                 "connected component of {} actionable items unblocking {} downstream issue(s)",
                 items.len(),
                 total_unblocks
+            )
+        } else if component.len() > items.len() {
+            format!(
+                "connected component of {} actionable items with shared downstream blockers",
+                items.len()
             )
         } else {
             format!("connected component of {} independent items", items.len())
@@ -581,55 +585,206 @@ mod tests {
 
     #[test]
     fn unique_unblocks_are_counted_once_in_summary_and_reason() {
-        let issues = vec![
-            Issue {
+        // Direct unit check on deduplication helper when multiple items list
+        // the same downstream ID.
+        let synthetic = vec![
+            super::ExecutionItem {
                 id: "A".to_string(),
                 title: "A".to_string(),
                 status: "open".to_string(),
-                issue_type: "task".to_string(),
-                ..Issue::default()
+                priority: 1,
+                score: 0.8,
+                unblocks: vec!["SHARED".to_string(), "ONLY-A".to_string()],
+                claim_command: String::new(),
+                show_command: String::new(),
             },
-            Issue {
+            super::ExecutionItem {
                 id: "B".to_string(),
                 title: "B".to_string(),
                 status: "open".to_string(),
-                issue_type: "task".to_string(),
-                ..Issue::default()
-            },
-            Issue {
-                id: "C".to_string(),
-                title: "C".to_string(),
-                status: "blocked".to_string(),
-                issue_type: "task".to_string(),
-                dependencies: vec![
-                    Dependency {
-                        depends_on_id: "A".to_string(),
-                        dep_type: "blocks".to_string(),
-                        ..Dependency::default()
-                    },
-                    Dependency {
-                        depends_on_id: "B".to_string(),
-                        dep_type: "blocks".to_string(),
-                        ..Dependency::default()
-                    },
-                ],
-                ..Issue::default()
+                priority: 1,
+                score: 0.7,
+                unblocks: vec!["SHARED".to_string()],
+                claim_command: String::new(),
+                show_command: String::new(),
             },
         ];
+        assert_eq!(unique_unblocks_count(synthetic.iter()), 2);
 
+        // Two actionable items in the same connected component unblocking
+        // distinct direct dependents count their union cleanly in summary/reason.
+        let issues = vec![
+            impact_issue("A", "open", &[]),
+            impact_issue("B", "open", &[]),
+            impact_issue("X", "open", &["A"]),
+            impact_issue("Y", "open", &["B"]),
+            impact_issue("JOIN", "open", &["X", "Y"]),
+        ];
         let graph = IssueGraph::build(&issues);
-        let mut scores = HashMap::new();
-        scores.insert("A".to_string(), 0.8);
-        scores.insert("B".to_string(), 0.7);
-
+        let scores = HashMap::from([("A".to_string(), 0.8), ("B".to_string(), 0.7)]);
         let plan = compute_execution_plan(&graph, &scores);
-        assert_eq!(plan.summary.unblocks_count, Some(1));
+        assert_eq!(plan.summary.unblocks_count, Some(2));
         assert_eq!(plan.tracks.len(), 1);
         assert!(
             plan.tracks[0]
                 .reason
-                .contains("unblocking 1 downstream issue")
+                .contains("unblocking 2 downstream issue")
         );
-        assert_eq!(unique_unblocks_count(plan.tracks[0].items.iter()), 1);
+        assert_eq!(unique_unblocks_count(plan.tracks[0].items.iter()), 2);
+    }
+
+    #[test]
+    fn plan_partial_unblock_omits_dependents_with_other_open_blockers() {
+        // GH #41 & Go TestGetExecutionPlanPartialUnblock:
+        // X depends on BOTH B and C. While both B and C are open, completing
+        // either one alone does NOT unblock X. Once C is closed, completing B
+        // directly unblocks X.
+        let both_open = vec![
+            impact_issue("B", "open", &[]),
+            impact_issue("C", "open", &[]),
+            impact_issue("X", "open", &["B", "C"]),
+        ];
+        let scores = HashMap::from([("B".to_string(), 0.8), ("C".to_string(), 0.7)]);
+        let plan_open = compute_execution_plan(&IssueGraph::build(&both_open), &scores);
+        assert_eq!(plan_open.total_actionable, 2);
+        assert_eq!(plan_open.total_blocked, 1);
+        assert_eq!(plan_open.summary.unblocks_count, Some(0));
+        let item_b = plan_open
+            .tracks
+            .iter()
+            .flat_map(|t| t.items.iter())
+            .find(|i| i.id == "B")
+            .expect("B in plan");
+        let item_c = plan_open
+            .tracks
+            .iter()
+            .flat_map(|t| t.items.iter())
+            .find(|i| i.id == "C")
+            .expect("C in plan");
+        assert!(
+            item_b.unblocks.is_empty(),
+            "B alone must not claim to unblock X while C is still open"
+        );
+        assert!(
+            item_c.unblocks.is_empty(),
+            "C alone must not claim to unblock X while B is still open"
+        );
+        assert!(
+            plan_open.tracks[0]
+                .reason
+                .contains("shared downstream blockers"),
+            "track reason should reflect shared blockers, got: {}",
+            plan_open.tracks[0].reason
+        );
+
+        let c_closed = vec![
+            impact_issue("B", "open", &[]),
+            impact_issue("C", "closed", &[]),
+            impact_issue("X", "open", &["B", "C"]),
+        ];
+        let plan_closed = compute_execution_plan(&IssueGraph::build(&c_closed), &scores);
+        assert_eq!(plan_closed.total_actionable, 1);
+        assert_eq!(plan_closed.summary.unblocks_count, Some(1));
+        assert_eq!(plan_closed.tracks[0].items[0].id, "B");
+        assert_eq!(plan_closed.tracks[0].items[0].unblocks, vec!["X"]);
+    }
+
+    #[test]
+    fn plan_unblocks_matches_actual_closed_snapshot_plan_diff() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-17T08:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let future = now + chrono::Duration::days(3);
+
+        let mut parent = impact_issue("PARENT", "open", &["B"]);
+        parent.issue_type = "epic".to_string();
+        let child = Issue {
+            id: "CHILD".to_string(),
+            title: "Child of parent".to_string(),
+            status: "open".to_string(),
+            issue_type: "task".to_string(),
+            priority: 2,
+            dependencies: vec![Dependency {
+                depends_on_id: "PARENT".to_string(),
+                dep_type: "parent-child".to_string(),
+                ..Dependency::default()
+            }],
+            ..Issue::default()
+        };
+        let mut deferred = impact_issue("DEFERRED_FUTURE", "open", &["B"]);
+        deferred.defer_until = Some(future);
+
+        let mut child_also_blocked = child.clone();
+        child_also_blocked.id = "CHILD_BLOCKED".to_string();
+        child_also_blocked.dependencies.push(Dependency {
+            depends_on_id: "C".to_string(),
+            dep_type: "blocks".to_string(),
+            ..Dependency::default()
+        });
+
+        let issues = vec![
+            impact_issue("B", "open", &[]),
+            impact_issue("C", "open", &[]),
+            impact_issue("T", "tombstone", &[]),
+            // Sole remaining blocker is B (T is closed-like tombstone) -> B unblocks SOLO.
+            impact_issue("SOLO", "open", &["B", "T"]),
+            // Blocked by both B and C -> neither alone unblocks JOINT.
+            impact_issue("JOINT", "open", &["B", "C"]),
+            // Status is explicitly blocked -> does not enter plan when B closes.
+            impact_issue("PARKED_BLOCKED", "blocked", &["B"]),
+            // Future defer_until -> does not enter plan when B closes.
+            deferred,
+            // Multi-hop chain: B -> SOLO -> HOP2 -> closing B alone unblocks SOLO, not HOP2.
+            impact_issue("HOP2", "open", &["SOLO"]),
+            // Inherited parent-child: closing B unblocks PARENT and CHILD, not CHILD_BLOCKED.
+            parent,
+            child,
+            child_also_blocked,
+        ];
+
+        let graph = IssueGraph::build(&issues);
+        let plan = super::compute_execution_plan_at(&graph, &HashMap::new(), now);
+        let before_ids: std::collections::HashSet<String> = plan
+            .tracks
+            .iter()
+            .flat_map(|t| t.items.iter().map(|i| i.id.clone()))
+            .collect();
+
+        // Exact equivalence invariant: for EVERY actionable item in the plan,
+        // `item.unblocks` MUST equal the sorted set of new IDs that appear in
+        // `compute_execution_plan_at` when that item is actually closed!
+        for item in plan.tracks.iter().flat_map(|t| t.items.iter()) {
+            let mut after_issues = issues.clone();
+            for candidate in &mut after_issues {
+                if candidate.id == item.id {
+                    candidate.status = "closed".to_string();
+                }
+            }
+            let after_plan = super::compute_execution_plan_at(
+                &IssueGraph::build(&after_issues),
+                &HashMap::new(),
+                now,
+            );
+            let mut expected_new_ids: Vec<String> = after_plan
+                .tracks
+                .iter()
+                .flat_map(|t| t.items.iter().map(|i| i.id.clone()))
+                .filter(|id| !before_ids.contains(id))
+                .collect();
+            expected_new_ids.sort();
+            assert_eq!(
+                item.unblocks, expected_new_ids,
+                "item {} unblocks must exactly match newly-actionable plan IDs after closing it",
+                item.id
+            );
+        }
+
+        let item_b = plan
+            .tracks
+            .iter()
+            .flat_map(|t| t.items.iter())
+            .find(|i| i.id == "B")
+            .expect("B in plan");
+        assert_eq!(item_b.unblocks, vec!["CHILD", "PARENT", "SOLO"]);
     }
 }

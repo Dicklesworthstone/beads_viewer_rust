@@ -538,6 +538,67 @@ impl IssueGraph {
         ids
     }
 
+    /// [`Self::actionable_ids_at`] evaluated with one issue treated as closed,
+    /// without cloning issue records or rebuilding graph topology.
+    #[must_use]
+    pub(crate) fn actionable_ids_after_closing_at(
+        &self,
+        issue_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<String> {
+        let mut ids = self.dependency_unblocked_ids_after_closing(issue_id);
+        ids.retain(|id| {
+            self.issue(id)
+                .is_some_and(|issue| issue.is_actionable_status() && !issue.is_deferred_at(now))
+        });
+        ids
+    }
+
+    /// Sorted IDs of issues that transition from non-actionable to actionable
+    /// when `issue_id` alone is closed at `now`.
+    ///
+    /// Matches single-step plan readiness: dependents that still have another
+    /// open blocker, non-actionable status (`blocked`/`deferred`/etc.), or a
+    /// future `defer_until` are excluded, while `parent-child` descendants
+    /// released when their blocked parent becomes unblocked are included.
+    #[must_use]
+    pub(crate) fn plan_unblocks_after_closing_at(
+        &self,
+        issue_id: &str,
+        actionable_before: &HashSet<String>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<String> {
+        if !self.issue(issue_id).is_some_and(Issue::is_open_like) {
+            return Vec::new();
+        }
+        // Fast path: closing `issue_id` can shrink the blocked set only if at
+        // least one open-like blocking dependent has `issue_id` as its sole
+        // open blocker.
+        let can_release_any = self.dependents(issue_id).into_iter().any(|dependent_id| {
+            self.issue(&dependent_id).is_some_and(Issue::is_open_like)
+                && self
+                    .blockers_by_issue
+                    .get(&dependent_id)
+                    .is_some_and(|blockers| {
+                        blockers.iter().all(|blocker| {
+                            blocker == issue_id
+                                || !self.issue(blocker).is_some_and(Issue::is_open_like)
+                        })
+                    })
+        });
+        if !can_release_any {
+            return Vec::new();
+        }
+
+        let mut unblocks = self
+            .actionable_ids_after_closing_at(issue_id, now)
+            .into_iter()
+            .filter(|id| id != issue_id && !actionable_before.contains(id))
+            .collect::<Vec<_>>();
+        unblocks.sort();
+        unblocks
+    }
+
     /// Non-closed issues with no open blocking dependency (directly or via a
     /// blocked parent), regardless of their own status. A `blocked`/`deferred`
     /// bead whose blockers are all closed IS in this set — it is
