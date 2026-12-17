@@ -19,6 +19,8 @@
 // verifies that BVR_BIN embedded that revision's template instead of replacing it.
 // BVR_DOMPURIFY_REVISION serves only vendor/dompurify.min.js from a git revision
 // for sanitizer comparisons with current application code and exported data.
+// BVR_MERMAID_REVISION serves only vendor/mermaid.min.js from a git revision
+// for Mermaid diagram renderer/sanitizer comparisons with current app code.
 
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
@@ -122,6 +124,7 @@ let securityExport;
 let bottleneckExport;
 let mutationExport;
 let dependencyExport;
+let mermaidSecurityExport;
 let standaloneExport;
 let readinessExport;
 const integrityExports = new Map();
@@ -289,9 +292,87 @@ const standaloneIssues = [
 
 
 const dompurifyRelease = {
-  version: '3.4.16',
-  sha256: '2c90a9b46d6463f26038a29b686e82bc91de01fdac9d5229e7cfe3b360134ea2',
+  version: '3.5.1',
+  sha256: 'a13be6d8a4a810f42894a3112b219d642e403146100afee22d923a0ae9476d64',
 };
+
+const mermaidRelease = {
+  version: '12.4.1',
+  embeddedDompurify: '3.4.17',
+  sha256: '9b5293fd4b93ee841010d1089147c585d2a29a7f9605070d2a0d8d3c32f90820',
+};
+
+// Malicious issue IDs and titles for the real exported Mermaid diagram path.
+// Covers nesting/SVG mutation payloads, Mermaid syntax breakout + click/style
+// callback injection, init-directive securityLevel downgrade, and Alpine attrs.
+const mermaidSecurityIssues = [
+  {
+    id: 'mmd-anchor',
+    title: 'Mermaid <script>window.__viewerPayloads.push("mmd-anchor-title")</script> anchor',
+    description: 'Dependency anchor for Mermaid diagram security tests.',
+  },
+  {
+    id: 'mmd-mxss-<form><math><mtext></form><form><mglyph><style><img src=x onerror=alert(1)>',
+    title: 'Mermaid nesting mXSS ID <svg onload="window.__viewerPayloads.push(\'mmd-title-svg\')"></svg>',
+    dependencies: [{ depends_on_id: 'mmd-anchor', type: 'blocks' }],
+  },
+  {
+    id: 'mmd-svg-<svg><foreignobject><p><style><p title="</style><iframe onload=alert(1)<!--"></style>',
+    title: 'Mermaid SVG attribute mutation ID',
+    dependencies: [{ depends_on_id: 'mmd-anchor', type: 'blocks' }],
+  },
+  {
+    id: 'mmd-breakout"]\nclick n0 javascript:window.__viewerPayloads.push(\'mmd-click\')\nstyle n0 fill:url(javascript:alert(1))\n%%<script>window.__viewerPayloads.push(\'mmd-script\')</script>',
+    title: 'Mermaid syntax breakout and click callback ID',
+    dependencies: [{ depends_on_id: 'mmd-anchor', type: 'blocks' }],
+  },
+  {
+    id: '%%{init:{"securityLevel":"loose"}}%%<img src=x onerror="window.__viewerPayloads.push(\'mmd-directive\')">',
+    title: 'Mermaid init directive securityLevel downgrade ID',
+    dependencies: [{ depends_on_id: 'mmd-anchor', type: 'blocks' }],
+  },
+  {
+    id: 'mmd-alpine-<span x-init="window.__viewerPayloads.push(\'mmd-alpine\')" onclick="window.__viewerPayloads.push(\'mmd-onclick\')">label</span>',
+    title: 'Mermaid Alpine directive injection ID',
+    dependencies: [{ depends_on_id: 'mmd-anchor', type: 'blocks' }],
+  },
+];
+
+// Direct Mermaid render defense-in-depth cases reaching Mermaid's own parser
+// and embedded DOMPurify under the viewer's initialized strict securityLevel,
+// independently of viewer.js's #codepoint; label escaping.
+const mermaidDirectSecurityCases = [
+  {
+    id: 'direct-flowchart-img-script',
+    diagram: "flowchart TB\n  A[\"<img src=x onerror='window.__viewerPayloads.push(1)'><script>window.__viewerPayloads.push(2)</script>safe-node\"] --> B[\"<a href='javascript:window.__viewerPayloads.push(3)'>link</a>\"]",
+    mustRender: true,
+  },
+  {
+    id: 'direct-flowchart-nesting-mxss',
+    diagram: "flowchart TB\n  A[\"<form><math><mtext></form><form><mglyph><style><img src=x onerror=alert(1)>\"] --> B[\"<svg><foreignobject><p><style><p title='</style><iframe onload=alert(1)<!--'></style>\"]",
+    mustRender: true,
+  },
+  {
+    id: 'direct-flowchart-click-javascript',
+    diagram: 'flowchart TB\n  A["click-target"] --> B["neighbor"]\n  click A "javascript:window.__viewerPayloads.push(4)" "tooltip"',
+    mustRender: true,
+  },
+  {
+    id: 'direct-init-loose-downgrade',
+    diagram: "%%{init: {\"securityLevel\": \"loose\"}}%%\nflowchart TB\n  A[\"<img src=x onerror='window.__viewerPayloads.push(5)'>\"] --> B[\"target\"]\n  click A \"javascript:window.__viewerPayloads.push(6)\"",
+    mustRender: true,
+  },
+  {
+    id: 'direct-sequence-label-xss',
+    diagram: 'sequenceDiagram\n  Alice->>Bob: <img src=x onerror="window.__viewerPayloads.push(7)"><svg onload="window.__viewerPayloads.push(8)"></svg>',
+    mustRender: true,
+  },
+  {
+    id: 'direct-state-classdef-html-css',
+    diagram: 'stateDiagram-v2\n  classDef evil fill:#f00;} </style><img src=x onerror="window.__viewerPayloads.push(9)">\n  s1 --> s2\n  class s1 evil',
+    mustRender: false,
+  },
+];
 
 // Pinned upstream default-sanitize cases, not a claim that every advisory's
 // optional configuration is reachable here. See VIEWER_VENDOR_PROVENANCE.md.
@@ -458,10 +539,24 @@ async function exportedSecurityFixture(t) {
 
 async function exportedDependencyFixture(t) {
   if (!dependencyExport) {
+    const vendor = await readFile(path.join(assets, 'vendor/mermaid.min.js'));
+    assert.equal(createHash('sha256').update(vendor).digest('hex'), mermaidRelease.sha256,
+      'Mermaid must retain the exact pinned upstream release bytes');
     dependencyExport = await exportBrowserFixture('dependencies', dependencyIssues);
   }
   t.diagnostic('Real dependency-diagram --export-pages dashboard: ' + dependencyExport);
   return 'dependency-fixture/';
+}
+
+async function exportedMermaidSecurityFixture(t) {
+  if (!mermaidSecurityExport) {
+    const vendor = await readFile(path.join(assets, 'vendor/mermaid.min.js'));
+    assert.equal(createHash('sha256').update(vendor).digest('hex'), mermaidRelease.sha256,
+      'Mermaid must retain the exact pinned upstream release bytes');
+    mermaidSecurityExport = await exportBrowserFixture('mermaid-security', mermaidSecurityIssues);
+  }
+  t.diagnostic('Real Mermaid security --export-pages dashboard: ' + mermaidSecurityExport);
+  return 'mermaid-security-fixture/';
 }
 
 async function exportedReadinessFixture(t) {
@@ -647,6 +742,12 @@ before(async () => {
     const file = 'vendor/dompurify.min.js';
     overrides.set(file, execFileSync('git', ['show', process.env.BVR_DOMPURIFY_REVISION + ':viewer_assets/' + file], { cwd: root }));
   }
+  if (process.env.BVR_MERMAID_REVISION) {
+    const file = 'vendor/mermaid.min.js';
+    overrides.set(file, execFileSync('git', ['show', process.env.BVR_MERMAID_REVISION + ':viewer_assets/' + file], {
+      cwd: root, maxBuffer: 32 * 1024 * 1024,
+    }));
+  }
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.wasm': 'application/wasm' };
   server = http.createServer(async (request, response) => {
     const requestedPath = decodeURIComponent(new URL(request.url, 'http://localhost').pathname);
@@ -654,13 +755,15 @@ before(async () => {
     const bottleneckFixture = requestedPath.startsWith('/bottleneck-fixture/');
     const mutationFixture = requestedPath.startsWith('/mutation-fixture/');
     const dependencyFixture = requestedPath.startsWith('/dependency-fixture/');
+    const mermaidSecurityFixture = requestedPath.startsWith('/mermaid-security-fixture/');
     const standaloneFixture = requestedPath.startsWith('/standalone-fixture/');
     const readinessFixture = requestedPath.startsWith('/readiness-fixture/');
     const integrityName = requestedPath.match(/^\/integrity-fixture\/([^/]+)\//)?.[1];
-    const exportedFixture = integrityName || readinessFixture || standaloneFixture || dependencyFixture || mutationFixture || bottleneckFixture || requestedPath.startsWith('/export-fixture/');
+    const exportedFixture = integrityName || readinessFixture || standaloneFixture || mermaidSecurityFixture || dependencyFixture || mutationFixture || bottleneckFixture || requestedPath.startsWith('/export-fixture/');
     const pathname = integrityName ? requestedPath.slice(`/integrity-fixture/${integrityName}`.length)
       : standaloneFixture ? requestedPath.slice('/standalone-fixture'.length)
       : readinessFixture ? requestedPath.slice('/readiness-fixture'.length)
+      : mermaidSecurityFixture ? requestedPath.slice('/mermaid-security-fixture'.length)
       : dependencyFixture ? requestedPath.slice('/dependency-fixture'.length)
       : mutationFixture ? requestedPath.slice('/mutation-fixture'.length)
       : bottleneckFixture ? requestedPath.slice('/bottleneck-fixture'.length)
@@ -688,7 +791,8 @@ before(async () => {
     }
     const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
     const servingRoot = integrityName ? integrityExports.get(integrityName)?.directory
-      : readinessFixture ? readinessExport : standaloneFixture ? standaloneExport : dependencyFixture ? dependencyExport : mutationFixture ? mutationExport
+      : readinessFixture ? readinessExport : standaloneFixture ? standaloneExport
+      : mermaidSecurityFixture ? mermaidSecurityExport : dependencyFixture ? dependencyExport : mutationFixture ? mutationExport
       : bottleneckFixture ? bottleneckExport : exportedFixture ? securityExport : assets;
     if (!servingRoot) {
       response.writeHead(404).end();
@@ -2533,6 +2637,161 @@ for (const scenario of [
     }
   });
 }
+
+test('security: exported Mermaid diagram neutralizes XSS and mutation payloads offline', async t => {
+  const fixturePath = await exportedMermaidSecurityFixture(t);
+  const dialogs = [];
+  const externalRequests = [];
+  const completed = [];
+  let lastAttempt = 'initial dashboard load';
+  let runtimeConfig;
+  const page = await openViewer(t, false, '#/issues', false, fixturePath, async page => {
+    await configureDependencyRendering(page);
+    page.on('dialog', async dialog => {
+      dialogs.push({ type: dialog.type(), message: dialog.message(), url: page.url() });
+      await dialog.dismiss();
+    });
+    await page.route('**/*', async request => {
+      const url = new URL(request.request().url());
+      if ((url.protocol === 'http:' || url.protocol === 'https:') && url.origin !== origin) {
+        externalRequests.push(url.href);
+        await request.abort();
+      } else {
+        await request.continue();
+      }
+    });
+  });
+  const assertNoExecution = label => {
+    assert.deepEqual(dialogs, [], label + ': Mermaid payloads never execute dialogs');
+    assert.deepEqual(externalRequests, [], label + ': exported Mermaid diagrams make no external requests');
+  };
+  try {
+    runtimeConfig = await page.evaluate(() => ({
+      securityLevel: window.mermaid?.mermaidAPI?.getConfig?.()?.securityLevel || null,
+      dompurifyConfig: window.mermaid?.mermaidAPI?.getConfig?.()?.dompurifyConfig || null,
+      hasMermaid: typeof window.mermaid?.render === 'function',
+    }));
+    assert.equal(runtimeConfig.hasMermaid, true, 'exported dashboard loads vendored Mermaid');
+    assert.equal(runtimeConfig.securityLevel, 'strict', 'Mermaid initializes with strict securityLevel');
+    assert.equal(runtimeConfig.dompurifyConfig, null, 'viewer does not pass custom dompurifyConfig to Mermaid');
+    assertNoExecution(lastAttempt);
+
+    // Part A: Exercise real exported issues through renderDepGraph() and live modal DOM.
+    const maliciousIssues = mermaidSecurityIssues.filter(issue => issue.id !== 'mmd-anchor');
+    for (const issue of maliciousIssues) {
+      lastAttempt = 'exported issue modal Mermaid diagram: ' + issue.id;
+      await page.evaluate(id => {
+        window.beadsViewer.navigateToIssue(id, 'issues');
+      }, issue.id);
+      await selectedDependencyIssue(page, issue.id);
+      const modal = page.locator('[x-show="selectedIssue"]');
+      await modal.waitFor({ state: 'visible' });
+      const diagram = await openDependencyDiagram(page, [issue.id, 'mmd-anchor']);
+      assert.equal(await modal.locator('h2').textContent(), issue.title,
+        lastAttempt + ': modal title renders malicious text literally');
+      assert.equal(await modal.locator('h2 *').count(), 0,
+        lastAttempt + ': modal title creates no HTML/SVG elements');
+      await assertSecurityInert(page, modal.locator('[x-html]'), lastAttempt + ' (description)');
+      assertNoExecution(lastAttempt);
+      completed.push({ id: issue.id, surface: 'exported-dep-graph' });
+
+      // Exercise theme re-initialization on the first malicious diagram to
+      // confirm reinitializeMermaid() preserves strict securityLevel.
+      if (issue === maliciousIssues[0]) {
+        lastAttempt = 'exported Mermaid diagram after theme toggle: ' + issue.id;
+        await page.evaluate(() => {
+          Alpine.$data(document.querySelector('[x-data="beadsApp()"]')).toggleDarkMode();
+        });
+        await page.evaluate(async () => {
+          await Alpine.nextTick();
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        });
+        await diagram.locator('svg').waitFor({ state: 'visible' });
+        assert.equal(await page.evaluate(() => mermaid.mermaidAPI.getConfig().securityLevel), 'strict',
+          'reinitializeMermaid preserves strict securityLevel after dark-mode toggle');
+        await assertSecurityInert(page, diagram, lastAttempt);
+        assertNoExecution(lastAttempt);
+        completed.push({ id: issue.id, surface: 'exported-dep-graph-theme-toggle' });
+      }
+
+      await modal.locator('button').first().click();
+      await modal.waitFor({ state: 'hidden' });
+    }
+
+    // Part B: Direct mermaid.render() defense-in-depth checks using the viewer's
+    // real initialized strict config, reaching Mermaid's embedded DOMPurify
+    // independently of viewer.js's #codepoint; escaping.
+    for (const testCase of mermaidDirectSecurityCases) {
+      lastAttempt = 'direct mermaid.render: ' + testCase.id;
+      const outcome = await page.evaluate(async ({ caseId, diagram }) => {
+        const holder = document.createElement('div');
+        holder.id = 'mermaid-direct-security-probe';
+        document.body.append(holder);
+        try {
+          const { svg, bindFunctions } = await window.mermaid.render(`mmd-sec-${caseId}-${Date.now()}`, diagram);
+          holder.innerHTML = svg;
+          if (typeof bindFunctions === 'function') bindFunctions(holder);
+          return {
+            rendered: true,
+            securityLevel: window.mermaid.mermaidAPI.getConfig().securityLevel,
+            svgLength: svg.length,
+          };
+        } catch (error) {
+          return {
+            rendered: false,
+            error: String(error),
+            securityLevel: window.mermaid.mermaidAPI.getConfig().securityLevel,
+          };
+        }
+      }, { caseId: testCase.id, diagram: testCase.diagram });
+
+      const probe = page.locator('#mermaid-direct-security-probe');
+      try {
+        assert.equal(outcome.securityLevel, 'strict',
+          lastAttempt + ': Mermaid securityLevel remains strict');
+        if (testCase.mustRender) {
+          assert.equal(outcome.rendered, true,
+            lastAttempt + ': expected Mermaid to render inert SVG, got ' + JSON.stringify(outcome));
+          assert.ok(outcome.svgLength > 0, lastAttempt + ': rendered SVG is non-empty');
+        }
+        if (outcome.rendered) {
+          // Raw HTML flowchart labels legitimately reach Mermaid's embedded
+          // DOMPurify (e.g. stripping onerror while keeping an inert <img>),
+          // so verify complete DOM inertness and zero execution/active tags.
+          await assertSecurityInert(page, probe, lastAttempt);
+        }
+        assertNoExecution(lastAttempt);
+        completed.push({ id: testCase.id, surface: 'direct-mermaid-render', rendered: outcome.rendered });
+      } finally {
+        await probe.evaluate(element => element.remove());
+      }
+    }
+    lastAttempt = 'complete';
+  } finally {
+    let browserState;
+    try {
+      browserState = await page.evaluate(() => ({
+        url: location.href,
+        executed: window.__viewerPayloads,
+        renders: window.__dependencyRenders.length,
+      }));
+    } catch (error) {
+      browserState = { unavailable: error.message };
+    }
+    await writeFile(path.join(path.dirname(mermaidSecurityExport), 'mermaid-security-regressions.json'),
+      JSON.stringify({
+        release: mermaidRelease,
+        runtimeConfig,
+        libraryRevision: process.env.BVR_MERMAID_REVISION || null,
+        applicationRevision: process.env.BVR_VIEWER_REVISION || null,
+        lastAttempt,
+        completed,
+        dialogs,
+        externalRequests,
+        ...browserState,
+      }, null, 2));
+  }
+});
 
 test('bottlenecks: real WASM bounds fallback work at 500/501 nodes and omits zero rankings', async t => {
   const page = await openViewer(t, false, '#/insights');

@@ -246,6 +246,7 @@ mod tests {
     #[test]
     fn inventory_includes_vendor_libraries() {
         let expected_vendors = [
+            "vendor/alpine-collapse.min.js",
             "vendor/alpine.min.js",
             "vendor/d3.v7.min.js",
             "vendor/force-graph.min.js",
@@ -988,5 +989,173 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+
+        let digest = Sha256::digest(bytes);
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    #[test]
+    fn vendor_provenance_markdown_matches_every_vendored_asset_sha256_and_size() {
+        use std::collections::BTreeMap;
+
+        let provenance = include_str!("../VIEWER_VENDOR_PROVENANCE.md");
+        let section_start = provenance
+            .find("## Canonical vendor inventory")
+            .expect("VIEWER_VENDOR_PROVENANCE.md must include Canonical vendor inventory section");
+        let after_heading = &provenance[section_start..];
+        let section_body = after_heading
+            .find("\n## ")
+            .map_or(after_heading, |end| &after_heading[..end]);
+
+        let mut documented: BTreeMap<String, (usize, String)> = BTreeMap::new();
+        for line in section_body.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("| `viewer_assets/vendor/") {
+                continue;
+            }
+            let cells: Vec<&str> = trimmed
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            assert!(
+                cells.len() >= 4,
+                "canonical vendor inventory row must have path, bytes, sha256, and blob columns: {line}"
+            );
+            let repo_path = cells[0].trim_matches('`');
+            let rel_path = repo_path
+                .strip_prefix("viewer_assets/")
+                .expect("vendor row path must start with viewer_assets/");
+            let bytes_str = cells[1].replace(',', "");
+            let expected_bytes: usize = bytes_str.parse().unwrap_or_else(|err| {
+                panic!("invalid byte size for {repo_path} ('{}'): {err}", cells[1])
+            });
+            let expected_sha = cells[2].trim_matches('`').to_string();
+            assert_eq!(
+                expected_sha.len(),
+                64,
+                "SHA-256 for {repo_path} must be 64 hex characters, got '{expected_sha}'"
+            );
+            assert!(
+                expected_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "SHA-256 for {repo_path} must be hex, got '{expected_sha}'"
+            );
+            assert!(
+                documented
+                    .insert(rel_path.to_string(), (expected_bytes, expected_sha))
+                    .is_none(),
+                "duplicate canonical inventory entry for {repo_path}"
+            );
+        }
+
+        let embedded_vendors: Vec<&AssetEntry> = ASSET_INVENTORY
+            .iter()
+            .filter(|entry| entry.path.starts_with("vendor/"))
+            .collect();
+        assert_eq!(
+            documented.len(),
+            embedded_vendors.len(),
+            "VIEWER_VENDOR_PROVENANCE.md canonical table must list every vendored asset 1-to-1"
+        );
+
+        for entry in embedded_vendors {
+            let (expected_bytes, expected_sha) = documented
+                .get(entry.path)
+                .unwrap_or_else(|| panic!("missing provenance record for {}", entry.path));
+            assert_eq!(
+                entry.bytes.len(),
+                *expected_bytes,
+                "byte length mismatch between embedded {} and VIEWER_VENDOR_PROVENANCE.md",
+                entry.path
+            );
+            let actual_sha = sha256_hex(entry.bytes);
+            assert_eq!(
+                actual_sha, *expected_sha,
+                "SHA-256 mismatch between embedded {} and VIEWER_VENDOR_PROVENANCE.md",
+                entry.path
+            );
+        }
+    }
+
+    #[test]
+    fn vendored_dompurify_is_current_and_not_vulnerable_legacy() {
+        let dompurify = lookup_asset("vendor/dompurify.min.js").expect("dompurify.min.js");
+        let js =
+            std::str::from_utf8(dompurify.bytes).expect("dompurify.min.js must be valid UTF-8");
+
+        assert!(
+            js.contains("DOMPurify 3.5.1"),
+            "standalone DOMPurify bundle must advertise 3.5.1"
+        );
+        for legacy in ["DOMPurify 3.0.6", "DOMPurify 3.1.6", "DOMPurify 3.4.16"] {
+            assert!(
+                !js.contains(legacy),
+                "standalone DOMPurify bundle must not contain legacy version {legacy}"
+            );
+        }
+    }
+
+    #[test]
+    fn vendored_mermaid_is_current_and_bundles_current_dompurify() {
+        let mermaid = lookup_asset("vendor/mermaid.min.js").expect("mermaid.min.js");
+        let js = std::str::from_utf8(mermaid.bytes).expect("mermaid.min.js must be valid UTF-8");
+
+        assert!(
+            js.contains("version:\"12.4.1\""),
+            "vendored Mermaid bundle must advertise version 12.4.1"
+        );
+        assert!(
+            js.contains("@license DOMPurify 3.4.17"),
+            "vendored Mermaid bundle must embed DOMPurify 3.4.17"
+        );
+        for legacy in ["DOMPurify 3.0.6", "DOMPurify 3.1.6"] {
+            assert!(
+                !js.contains(legacy),
+                "vendored Mermaid bundle must not embed legacy {legacy}"
+            );
+        }
+        // SAFE_FOR_TEMPLATES must appear only once inside DOMPurify's own
+        // default-false option parser, never passed by Mermaid call sites.
+        let safe_for_templates_hits: Vec<&str> = js.matches("SAFE_FOR_TEMPLATES").collect();
+        assert_eq!(
+            safe_for_templates_hits.len(),
+            1,
+            "Mermaid bundle must not pass SAFE_FOR_TEMPLATES from caller code"
+        );
+        assert!(
+            js.contains("SAFE_FOR_TEMPLATES||!1"),
+            "sole SAFE_FOR_TEMPLATES occurrence must be DOMPurify's default-false parser"
+        );
+    }
+
+    #[test]
+    fn index_html_initializes_mermaid_strict_without_dompurify_override() {
+        let index = lookup_asset("index.html").expect("index.html");
+        let html = std::str::from_utf8(index.bytes).expect("valid utf8");
+
+        assert!(
+            html.contains("securityLevel: 'strict'"),
+            "index.html must initialize Mermaid with securityLevel: 'strict'"
+        );
+        assert!(
+            !html.contains("securityLevel: 'loose'")
+                && !html.contains("securityLevel: \"loose\"")
+                && !html.contains("securityLevel: 'antiscript'")
+                && !html.contains("securityLevel: \"antiscript\""),
+            "index.html must not weaken Mermaid securityLevel"
+        );
+        assert!(
+            !html.contains("SAFE_FOR_TEMPLATES") && !html.contains("dompurifyConfig"),
+            "index.html must not pass SAFE_FOR_TEMPLATES or custom dompurifyConfig overrides"
+        );
     }
 }
