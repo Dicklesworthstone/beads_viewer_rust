@@ -10,6 +10,9 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use crate::model::Issue;
+use crate::store_consistency::{
+    SourceProvenance, StoreConsistencyReport, format_provenance_markdown,
+};
 use crate::{BvrError, Result};
 
 const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -122,13 +125,31 @@ pub fn export_markdown_with_hooks(
     no_hooks: bool,
     repo_path: Option<&Path>,
 ) -> Result<()> {
+    export_markdown_with_hooks_and_provenance(issues, export_path, no_hooks, repo_path, None, None)
+}
+
+pub fn export_markdown_with_hooks_and_provenance(
+    issues: &[Issue],
+    export_path: &Path,
+    no_hooks: bool,
+    repo_path: Option<&Path>,
+    provenance: Option<&SourceProvenance>,
+    consistency: Option<&StoreConsistencyReport>,
+) -> Result<()> {
     run_export_with_hooks(
         export_path,
         "markdown",
         issues.len(),
         no_hooks,
         repo_path,
-        |resolved_export_path| write_markdown_report(issues, resolved_export_path),
+        |resolved_export_path| {
+            write_markdown_report_with_provenance(
+                issues,
+                resolved_export_path,
+                provenance,
+                consistency,
+            )
+        },
     )
 }
 
@@ -573,19 +594,32 @@ fn format_hook_summary(results: &[HookRunResult]) -> String {
     summary.trim_end().to_string()
 }
 
-fn write_markdown_report(issues: &[Issue], export_path: &Path) -> Result<()> {
+fn write_markdown_report_with_provenance(
+    issues: &[Issue],
+    export_path: &Path,
+    provenance: Option<&SourceProvenance>,
+    consistency: Option<&StoreConsistencyReport>,
+) -> Result<()> {
     if let Some(parent) = export_path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
 
-    let report = generate_markdown_report(issues);
+    let report = generate_markdown_report_with_provenance(issues, provenance, consistency);
     std::fs::write(export_path, report)?;
     Ok(())
 }
 
 pub fn generate_markdown_report(issues: &[Issue]) -> String {
+    generate_markdown_report_with_provenance(issues, None, None)
+}
+
+pub fn generate_markdown_report_with_provenance(
+    issues: &[Issue],
+    provenance: Option<&SourceProvenance>,
+    consistency: Option<&StoreConsistencyReport>,
+) -> String {
     let mut sorted = issues.to_vec();
     sorted.sort_by(compare_issues_for_markdown);
 
@@ -621,6 +655,10 @@ pub fn generate_markdown_report(issues: &[Issue]) -> String {
     let _ = writeln!(markdown, "| In Progress | {in_progress_count} |");
     let _ = writeln!(markdown, "| Blocked | {blocked_count} |");
     let _ = writeln!(markdown, "| Closed | {closed_count} |\n");
+
+    if let Some(provenance) = provenance {
+        markdown.push_str(&format_provenance_markdown(provenance, consistency));
+    }
 
     for issue in sorted {
         let _ = writeln!(markdown, "## {} {}\n", issue.id, issue.title);

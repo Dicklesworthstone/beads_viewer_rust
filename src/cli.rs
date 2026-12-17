@@ -403,6 +403,26 @@ pub struct Cli {
     #[arg(long, action = ArgAction::SetTrue)]
     pub robot_drift: bool,
 
+    /// Run a bounded, read-only JSONL-vs-SQLite provenance and consistency
+    /// check and emit structured diagnostics.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub robot_consistency: bool,
+
+    /// Attach a bounded, read-only JSONL-vs-SQLite consistency check to
+    /// robot, TUI, or export outputs without rewriting either store.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub check_consistency: bool,
+
+    /// Wall-clock time budget in milliseconds for consistency checking
+    /// (default: 2000; requires --check-consistency or --robot-consistency).
+    #[arg(long)]
+    pub consistency_timeout_ms: Option<u64>,
+
+    /// Maximum issue count scanned per store during consistency checking
+    /// (default: 50000; requires --check-consistency or --robot-consistency).
+    #[arg(long)]
+    pub consistency_max_issues: Option<usize>,
+
     #[arg(long)]
     pub search: Option<String>,
 
@@ -709,6 +729,7 @@ impl Cli {
             || self.robot_causality.is_some()
             || self.save_baseline.is_some()
             || self.robot_drift
+            || self.robot_consistency
             || self.check_drift
             || self.robot_search
             || self.robot_recipes
@@ -836,6 +857,8 @@ const AGENT_BOOL_COMMANDS: &[(&str, &str)] = &[
     ("triage-by-label", "--robot-triage-by-label"),
     ("economics", "--robot-economics"),
     ("delivery", "--robot-delivery"),
+    ("consistency", "--robot-consistency"),
+    ("store-consistency", "--robot-consistency"),
 ];
 
 /// Robot commands whose first positional is their value:

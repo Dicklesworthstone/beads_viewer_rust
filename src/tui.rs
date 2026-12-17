@@ -1322,6 +1322,18 @@ fn build_header_text(app: &BvrApp, width: u16) -> RichText {
         );
         line.push_span(RichSpan::styled(" | ", tokens::dim()));
         push_chip(&mut line, app.list_filter.label(), SemanticTone::Muted);
+        if let Some(ref report) = app.store_consistency
+            && !report.status.is_healthy()
+        {
+            let badge = crate::store_consistency::format_tui_consistency_badge(report);
+            let tone = if report.divergent {
+                SemanticTone::Danger
+            } else {
+                SemanticTone::Warning
+            };
+            line.push_span(RichSpan::styled(" | ", tokens::dim()));
+            push_chip(&mut line, &badge, tone);
+        }
         return RichText::from_lines([line]);
     }
 
@@ -1380,6 +1392,26 @@ fn build_header_text(app: &BvrApp, width: u16) -> RichText {
     if app.slow_metrics_pending {
         line.push_span(RichSpan::styled(" | metrics: ", tokens::dim()));
         push_chip(&mut line, "computing...", SemanticTone::Warning);
+    }
+    if let Some(ref provenance) = app.source_provenance {
+        let src = crate::store_consistency::format_tui_source_label(provenance);
+        line.push_span(RichSpan::styled(" | ", tokens::dim()));
+        push_metric_chip(&mut line, "src", &src, SemanticTone::Muted);
+    }
+    if let Some(ref report) = app.store_consistency {
+        let badge = crate::store_consistency::format_tui_consistency_badge(report);
+        let tone = match report.status {
+            crate::store_consistency::ConsistencyStatus::VerifiedMatch => SemanticTone::Success,
+            crate::store_consistency::ConsistencyStatus::Divergent => SemanticTone::Danger,
+            crate::store_consistency::ConsistencyStatus::Unstable
+            | crate::store_consistency::ConsistencyStatus::Unavailable
+            | crate::store_consistency::ConsistencyStatus::Incomplete => SemanticTone::Warning,
+            crate::store_consistency::ConsistencyStatus::JsonlOnly
+            | crate::store_consistency::ConsistencyStatus::SqliteOnly
+            | crate::store_consistency::ConsistencyStatus::NotApplicable => SemanticTone::Muted,
+        };
+        line.push_span(RichSpan::styled(" | ", tokens::dim()));
+        push_metric_chip(&mut line, "store", &badge, tone);
     }
     line.push_span(RichSpan::styled(" |", tokens::dim()));
     RichText::from_lines([line])
@@ -3345,6 +3377,8 @@ struct BvrApp {
     time_travel_last_ref: Option<String>,
     priority_hints_visible: bool,
     status_msg: String,
+    source_provenance: Option<crate::store_consistency::SourceProvenance>,
+    store_consistency: Option<crate::store_consistency::StoreConsistencyReport>,
     slow_metrics_pending: bool,
     #[cfg(not(test))]
     slow_metrics_rx: Option<std::sync::mpsc::Receiver<crate::analysis::graph::GraphMetrics>>,
@@ -13740,12 +13774,55 @@ impl BvrApp {
     fn main_go_status_bar(&self, width: u16) -> RichLine {
         let width = usize::from(width);
         if !self.status_msg.is_empty() {
-            let error = self.status_msg.to_ascii_lowercase().contains("error")
-                || self.status_msg.to_ascii_lowercase().contains("fail");
-            let text = format!("  {} {}  ", if error { "✗" } else { "✓" }, self.status_msg);
+            let lower = self.status_msg.to_ascii_lowercase();
+            let error = lower.contains("error") || lower.contains("fail");
+            let warning = !error
+                && (lower.contains("drift")
+                    || lower.contains("incomplete")
+                    || lower.contains("unstable")
+                    || lower.contains("unavailable"));
+            let glyph = if error {
+                "✗"
+            } else if warning {
+                "⚠"
+            } else {
+                "✓"
+            };
+            let prefix = if warning {
+                match (
+                    self.source_provenance.as_ref(),
+                    self.store_consistency.as_ref(),
+                ) {
+                    (Some(prov), Some(report)) => format!(
+                        "[src={} store={}] ",
+                        crate::store_consistency::format_tui_source_label(prov),
+                        crate::store_consistency::format_tui_consistency_badge(report),
+                    ),
+                    (Some(prov), None) => format!(
+                        "[src={}] ",
+                        crate::store_consistency::format_tui_source_label(prov),
+                    ),
+                    (None, Some(report)) => format!(
+                        "[store={}] ",
+                        crate::store_consistency::format_tui_consistency_badge(report),
+                    ),
+                    (None, None) => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let text = format!("  {glyph} {prefix}{}  ", self.status_msg);
+            let style = if warning {
+                Style::new()
+                    .fg(tokens::FG_WARNING)
+                    .bg(tokens::BG_HIGHLIGHT)
+                    .bold()
+            } else {
+                tokens::status_message(error)
+            };
             return RichLine::from_spans([RichSpan::styled(
                 truncate_with_ellipsis(&text, width, "…"),
-                tokens::status_message(error),
+                style,
             )]);
         }
         let (icon, name) = match self.list_filter {
@@ -13911,6 +13988,39 @@ impl BvrApp {
                 " ◌ computing metrics… ",
                 tokens::info_text(),
             ));
+        }
+
+        if width >= 80 {
+            if let Some(ref prov) = self.source_provenance {
+                let src = crate::store_consistency::format_tui_source_label(prov);
+                spans.push(RichSpan::styled(
+                    format!(" src={src} "),
+                    tokens::footer_hint(),
+                ));
+            }
+            if let Some(ref report) = self.store_consistency {
+                let badge = crate::store_consistency::format_tui_consistency_badge(report);
+                let style = match report.status {
+                    crate::store_consistency::ConsistencyStatus::VerifiedMatch => {
+                        Style::new().fg(tokens::FG_SUCCESS).bg(stats_bg)
+                    }
+                    crate::store_consistency::ConsistencyStatus::Divergent => {
+                        tokens::status_message(true)
+                    }
+                    crate::store_consistency::ConsistencyStatus::Unstable
+                    | crate::store_consistency::ConsistencyStatus::Unavailable
+                    | crate::store_consistency::ConsistencyStatus::Incomplete => Style::new()
+                        .fg(tokens::FG_WARNING)
+                        .bg(tokens::BG_HIGHLIGHT)
+                        .bold(),
+                    crate::store_consistency::ConsistencyStatus::JsonlOnly
+                    | crate::store_consistency::ConsistencyStatus::SqliteOnly
+                    | crate::store_consistency::ConsistencyStatus::NotApplicable => {
+                        tokens::footer_hint()
+                    }
+                };
+                spans.push(RichSpan::styled(format!(" store={badge} "), style));
+            }
         }
 
         let sep = " │ ";
@@ -21023,6 +21133,8 @@ fn new_app_with_background(
         modal_repo_filter: None,
         priority_hints_visible: false,
         status_msg: String::new(),
+        source_provenance: None,
+        store_consistency: None,
         slow_metrics_pending,
         #[cfg(not(test))]
         slow_metrics_rx,
@@ -21079,6 +21191,20 @@ fn interactive_frame_budget() -> ftui::render::budget::FrameBudgetConfig {
 }
 
 impl BvrApp {
+    fn apply_source_context(
+        &mut self,
+        source_provenance: Option<crate::store_consistency::SourceProvenance>,
+        store_consistency: Option<crate::store_consistency::StoreConsistencyReport>,
+    ) {
+        if let Some(ref report) = store_consistency
+            && let Some(msg) = crate::store_consistency::format_tui_consistency_status(report)
+        {
+            self.status_msg = msg;
+        }
+        self.source_provenance = source_provenance;
+        self.store_consistency = store_consistency;
+    }
+
     /// Computed views initialise their data lazily when toggled via
     /// keybinding, but `--view` and `--debug-render` bypass those toggle
     /// functions. Trigger the same initialisation so the view is populated
@@ -21102,8 +21228,20 @@ pub fn run_tui_with_background(
     initial_view: Option<ViewMode>,
     initial_filter: Option<ListFilter>,
 ) -> Result<()> {
+    run_tui_with_options(issues, background_config, initial_view, initial_filter, None, None)
+}
+
+pub fn run_tui_with_options(
+    issues: Vec<Issue>,
+    background_config: Option<BackgroundModeConfig>,
+    initial_view: Option<ViewMode>,
+    initial_filter: Option<ListFilter>,
+    source_provenance: Option<crate::store_consistency::SourceProvenance>,
+    store_consistency: Option<crate::store_consistency::StoreConsistencyReport>,
+) -> Result<()> {
     let mode = initial_view.unwrap_or(ViewMode::Main);
     let mut model = new_app_with_background(issues, mode, background_config);
+    model.apply_source_context(source_provenance, store_consistency);
     if let Some(filter) = initial_filter {
         model.list_filter = filter;
     }
@@ -21535,12 +21673,24 @@ pub fn render_debug_view(
     width: u16,
     height: u16,
 ) -> Result<String> {
+    render_debug_view_with_provenance(issues, view_name, width, height, None, None)
+}
+
+pub fn render_debug_view_with_provenance(
+    issues: Vec<Issue>,
+    view_name: &str,
+    width: u16,
+    height: u16,
+    source_provenance: Option<crate::store_consistency::SourceProvenance>,
+    store_consistency: Option<crate::store_consistency::StoreConsistencyReport>,
+) -> Result<String> {
     let (mode, kind) = parse_debug_render_target(view_name)?;
 
     #[cfg(test)]
     set_pane_split_state(PaneSplitState::default());
 
     let mut app = new_app(issues, mode);
+    app.apply_source_context(source_provenance, store_consistency);
     if matches!(mode, ViewMode::History) && matches!(kind, DebugRenderKind::Layout) {
         app.history_view_mode = HistoryViewMode::Bead;
     }
@@ -22296,6 +22446,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -24820,6 +24972,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -24935,6 +25089,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -25044,6 +25200,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -25171,6 +25329,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -25282,6 +25442,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -25394,6 +25556,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -25507,6 +25671,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -25615,6 +25781,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -25738,6 +25906,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -25885,6 +26055,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -26137,6 +26309,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),
@@ -26252,6 +26426,8 @@ mod tests {
             modal_repo_filter: None,
             priority_hints_visible: false,
             status_msg: String::new(),
+            source_provenance: None,
+            store_consistency: None,
             slow_metrics_pending: false,
             #[cfg(test)]
             key_trace: Vec::new(),

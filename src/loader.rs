@@ -764,6 +764,14 @@ enum DataSourceMode {
 }
 
 impl DataSourceMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Jsonl => "jsonl",
+            Self::Sqlite => "sqlite",
+        }
+    }
+
     fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(Self::Auto),
@@ -835,7 +843,11 @@ impl IssueSource {
     }
 }
 
-fn sqlite_wal_path(path: &Path) -> PathBuf {
+pub(crate) fn data_source_mode_label() -> Result<String> {
+    Ok(DataSourceMode::from_environment()?.as_str().to_string())
+}
+
+pub(crate) fn sqlite_wal_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push("-wal");
     PathBuf::from(name)
@@ -861,7 +873,7 @@ pub fn is_bd_workspace(beads_dir: &Path) -> bool {
         .any(|dir| beads_dir.join(dir).is_dir())
 }
 
-fn is_sqlite_path(path: &Path) -> bool {
+pub(crate) fn is_sqlite_path(path: &Path) -> bool {
     path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
@@ -871,7 +883,7 @@ fn is_sqlite_path(path: &Path) -> bool {
 }
 
 /// `BEADS_DB` when it names an existing file: that exact file is the source.
-fn beads_db_env_file() -> Option<PathBuf> {
+pub(crate) fn beads_db_env_file() -> Option<PathBuf> {
     let raw = std::env::var(BEADS_DB_ENV).ok()?;
     let path = PathBuf::from(raw.trim());
     (!raw.trim().is_empty() && path.is_file()).then_some(path)
@@ -962,7 +974,7 @@ pub fn resolve_beads_redirect(beads_dir: &Path) -> Result<PathBuf> {
     Ok(current)
 }
 
-fn resolve_metadata_path(beads_dir: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_metadata_path(beads_dir: &Path, name: &str) -> Option<PathBuf> {
     let name = name.trim();
     if name.is_empty() {
         return None;

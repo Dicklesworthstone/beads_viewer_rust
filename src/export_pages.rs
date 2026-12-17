@@ -23,6 +23,9 @@ use crate::export_sqlite::{
     populate_export_database, snapshot_export_database,
 };
 use crate::model::Issue;
+use crate::store_consistency::{
+    SourceProvenance, StoreConsistencyReport, format_provenance_markdown,
+};
 use crate::{BvrError, Result};
 
 const DEFAULT_PAGES_TITLE: &str = "Project Issues";
@@ -98,6 +101,10 @@ pub struct ExportPagesSummary {
     pub include_closed: bool,
     pub include_history: bool,
     pub files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_provenance: Option<SourceProvenance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_consistency: Option<StoreConsistencyReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +118,10 @@ struct PagesMeta {
     include_history: bool,
     generator: String,
     version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_provenance: Option<SourceProvenance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store_consistency: Option<StoreConsistencyReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -230,6 +241,17 @@ pub fn export_pages_bundle_with_history(
     options: &ExportPagesOptions,
     history: &BTreeMap<String, HistoryBeadCompat>,
 ) -> Result<ExportPagesSummary> {
+    export_pages_bundle_with_context(issues, output_dir, options, history, None, None)
+}
+
+pub fn export_pages_bundle_with_context(
+    issues: &[Issue],
+    output_dir: &Path,
+    options: &ExportPagesOptions,
+    history: &BTreeMap<String, HistoryBeadCompat>,
+    source_provenance: Option<&SourceProvenance>,
+    store_consistency: Option<&StoreConsistencyReport>,
+) -> Result<ExportPagesSummary> {
     let mut publication = PagesPublication::new(output_dir)?;
     let database_guard =
         snapshot_export_database(&publication.output_dir, &publication.staged_dir)?;
@@ -239,6 +261,8 @@ pub fn export_pages_bundle_with_history(
         output_dir,
         options,
         history,
+        source_provenance,
+        store_consistency,
     )?;
     publication.prepare(&summary.files)?;
 
@@ -257,6 +281,8 @@ fn build_pages_bundle(
     logical_output_dir: &Path,
     options: &ExportPagesOptions,
     prepared_history: &BTreeMap<String, HistoryBeadCompat>,
+    source_provenance: Option<&SourceProvenance>,
+    store_consistency: Option<&StoreConsistencyReport>,
 ) -> Result<ExportPagesSummary> {
     let title = options
         .title
@@ -299,6 +325,8 @@ fn build_pages_bundle(
         include_history: options.include_history,
         generator: "bvr".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        source_provenance: source_provenance.cloned(),
+        store_consistency: store_consistency.cloned(),
     };
 
     let mut files = Vec::<String>::new();
@@ -413,6 +441,8 @@ fn build_pages_bundle(
         include_closed: options.include_closed,
         include_history: options.include_history,
         files,
+        source_provenance: source_provenance.cloned(),
+        store_consistency: store_consistency.cloned(),
     };
 
     write_json(output_dir.join("data/export_summary.json"), &summary)?;
@@ -907,6 +937,10 @@ fn generate_deploy_readme(title: &str, meta: &PagesMeta) -> String {
         .as_deref()
         .map(|subtitle| format!("- **Subtitle**: {subtitle}\n"))
         .unwrap_or_default();
+    let provenance_block = meta.source_provenance.as_ref().map_or_else(
+        String::new,
+        |prov| format!("\n{}", format_provenance_markdown(prov, meta.store_consistency.as_ref())),
+    );
     format!(
         "# {title}\n\
          \n\
@@ -935,12 +969,14 @@ fn generate_deploy_readme(title: &str, meta: &PagesMeta) -> String {
          {subtitle_line}\
          - **Issues**: {count}\n\
          - **Generated**: {at}\n\
-         - **Generator**: bvr v{version}\n",
+         - **Generator**: bvr v{version}\n\
+         {provenance_block}",
         subtitle_line = subtitle_line,
         version = meta.version,
         count = meta.issue_count,
         at = meta.generated_at,
         path = ".",
+        provenance_block = provenance_block,
     )
 }
 
@@ -2766,6 +2802,8 @@ mod tests {
             include_history: true,
             generator: "bvr".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
+            source_provenance: None,
+            store_consistency: None,
         };
         let readme = generate_deploy_readme("Test Project", &meta);
         assert!(readme.contains("# Test Project"));

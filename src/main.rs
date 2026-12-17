@@ -26,6 +26,13 @@ use bvr::loader;
 use bvr::robot::{
     compute_data_hash, default_field_descriptions, emit_with_stats, envelope, envelope_empty,
     generate_robot_capabilities, generate_robot_docs, generate_robot_schemas,
+    set_robot_source_context,
+};
+use bvr::store_consistency::{
+    ConsistencyCheckLimits, ResolvedStoreContext, SourceProvenance, StoreConsistencyReport,
+    check_store_consistency, resolve_store_context_for_as_of,
+    resolve_store_context_for_explicit_path, resolve_store_context_for_repo,
+    resolve_store_context_for_workspace,
 };
 use chrono::{DateTime, Duration, Local, Utc};
 use clap::Parser;
@@ -386,6 +393,19 @@ fn validate_orphaned_modifier_flags(cli: &Cli) -> Option<String> {
         );
     }
 
+    let consistency_flags = ["--consistency-timeout-ms", "--consistency-max-issues"];
+    if !cli.check_consistency
+        && !cli.robot_consistency
+        && consistency_flags
+            .iter()
+            .any(|flag| arg_flag_was_explicit_in_args(&raw_args, flag))
+    {
+        return Some(
+            "error: consistency bounds modifiers require --check-consistency or --robot-consistency"
+                .to_string(),
+        );
+    }
+
     None
 }
 
@@ -737,6 +757,9 @@ fn main() -> ExitCode {
                 };
                 let (issues, history_context) =
                     load_issues_for_pages(&cli, options.include_history)?;
+                let store_context = resolve_store_context_for_cli(&cli, &issues);
+                let provenance = store_context.as_ref().map(|ctx| &ctx.provenance);
+                let consistency = maybe_check_consistency(&cli, store_context.as_ref());
                 let count = count_pages_export_issues(&issues, &options);
                 let hook_project_dir = project_dir_for_export_hooks(&cli)?;
                 bvr::export_md::run_export_with_hooks(
@@ -752,6 +775,8 @@ fn main() -> ExitCode {
                             resolved_output,
                             &options,
                             &history_context,
+                            provenance,
+                            consistency.as_ref(),
                         )
                     },
                 )?;
@@ -867,6 +892,40 @@ fn main() -> ExitCode {
         }
     };
     let load_duration = load_start.elapsed();
+
+    let store_context = resolve_store_context_for_cli(&cli, &issues);
+    let source_provenance: Option<SourceProvenance> =
+        store_context.as_ref().map(|ctx| ctx.provenance.clone());
+    let store_consistency: Option<StoreConsistencyReport> =
+        maybe_check_consistency(&cli, store_context.as_ref());
+
+    if cli.robot_consistency {
+        let report = store_consistency.unwrap_or_else(|| {
+            let fallback_ctx = store_context.unwrap_or_else(|| {
+                resolve_store_context_for_as_of("unknown", "unknown")
+            });
+            check_store_consistency(
+                &fallback_ctx,
+                ConsistencyCheckLimits::with_overrides(
+                    cli.consistency_timeout_ms,
+                    cli.consistency_max_issues,
+                ),
+            )
+        });
+        let exit_code = report.recommended_exit_code();
+        let output = RobotConsistencyOutput {
+            envelope: envelope(&issues),
+            report,
+        };
+        if let Err(error) = emit_with_stats(cli.format, &output, cli.stats) {
+            eprintln!("error: {error}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::from(exit_code);
+    }
+
+    let _robot_source_context_guard =
+        set_robot_source_context(source_provenance.clone(), store_consistency.clone());
 
     if let Some(repo_filter) = cli.repo.as_deref() {
         issues = filter_by_repo(issues, repo_filter);
@@ -2523,6 +2582,8 @@ fn main() -> ExitCode {
                     resolved_export_path,
                     &options,
                     &pages_history_context,
+                    source_provenance.as_ref(),
+                    store_consistency.as_ref(),
                 )
             },
         ) {
@@ -2729,12 +2790,20 @@ fn main() -> ExitCode {
                     cli.no_hooks,
                     Some(hook_project_dir.as_path()),
                     |resolved_export_path| {
+                        let refreshed_ctx =
+                            resolve_store_context_for_cli(&cli, &refreshed_issues);
+                        let refreshed_provenance =
+                            refreshed_ctx.as_ref().map(|ctx| &ctx.provenance);
+                        let refreshed_consistency =
+                            maybe_check_consistency(&cli, refreshed_ctx.as_ref());
                         export_pages_for_cli(
                             &cli,
                             &refreshed_issues,
                             resolved_export_path,
                             &options,
                             &refreshed_history_context,
+                            refreshed_provenance,
+                            refreshed_consistency.as_ref(),
                         )
                     },
                 ) {
@@ -2788,7 +2857,13 @@ fn main() -> ExitCode {
                 Err("custom templates require markdown export".to_string())
             }
             Some(template) => render_report_template(&issues, Path::new(template), include_graph),
-            None => render_export_report(&issues, &format, include_graph),
+            None => render_export_report_with_provenance(
+                &issues,
+                &format,
+                include_graph,
+                source_provenance.as_ref(),
+                store_consistency.as_ref(),
+            ),
         };
         let content = match rendered {
             Ok(content) => content,
@@ -2867,11 +2942,13 @@ fn main() -> ExitCode {
                 },
             )
         } else {
-            bvr::export_md::export_markdown_with_hooks(
+            bvr::export_md::export_markdown_with_hooks_and_provenance(
                 &issues,
                 export_path,
                 cli.no_hooks,
                 Some(hook_project_dir.as_path()),
+                source_provenance.as_ref(),
+                store_consistency.as_ref(),
             )
         };
         if let Err(error) = result {
@@ -2882,11 +2959,13 @@ fn main() -> ExitCode {
     }
 
     if let Some(ref view_name) = cli.debug_render {
-        match bvr::tui::render_debug_view(
+        match bvr::tui::render_debug_view_with_provenance(
             issues.to_vec(),
             view_name,
             cli.debug_width,
             cli.debug_height,
+            source_provenance.clone(),
+            store_consistency.clone(),
         ) {
             Ok(output) => {
                 println!("{output}");
@@ -2925,11 +3004,13 @@ fn main() -> ExitCode {
             bvr::tui::ListFilter::All
         })
     });
-    match bvr::tui::run_tui_with_background(
+    match bvr::tui::run_tui_with_options(
         issues.to_vec(),
         background_runtime,
         initial_view,
         initial_filter,
+        source_provenance,
+        store_consistency,
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -3784,15 +3865,67 @@ fn pages_history_revision(
     }
 }
 
+fn resolve_store_context_for_cli(
+    cli: &Cli,
+    issues: &[bvr::model::Issue],
+) -> Option<ResolvedStoreContext> {
+    let ctx = if let Some(ref revision) = cli.as_of {
+        let label = match resolve_issue_load_target(cli).ok() {
+            Some(IssueLoadTarget::BeadsFile(path)) => path.display().to_string(),
+            Some(IssueLoadTarget::WorkspaceConfig(path)) => path.display().to_string(),
+            Some(IssueLoadTarget::RepoPath(Some(path))) => path.display().to_string(),
+            _ => ".beads".to_string(),
+        };
+        Some(resolve_store_context_for_as_of(revision, &label))
+    } else {
+        match resolve_issue_load_target(cli).ok()? {
+            IssueLoadTarget::BeadsFile(path) => {
+                resolve_store_context_for_explicit_path(&path, false).ok()
+            }
+            IssueLoadTarget::WorkspaceConfig(path) => {
+                Some(resolve_store_context_for_workspace(&path))
+            }
+            IssueLoadTarget::RepoPath(repo_path) => {
+                resolve_store_context_for_repo(repo_path.as_deref()).ok()
+            }
+        }
+    };
+    ctx.map(|resolved| resolved.with_loaded_issues(issues))
+}
+
+fn maybe_check_consistency(
+    cli: &Cli,
+    store_context: Option<&ResolvedStoreContext>,
+) -> Option<StoreConsistencyReport> {
+    if !cli.robot_consistency && !cli.check_consistency {
+        return None;
+    }
+    let ctx = store_context?;
+    let limits = ConsistencyCheckLimits::with_overrides(
+        cli.consistency_timeout_ms,
+        cli.consistency_max_issues,
+    );
+    Some(check_store_consistency(ctx, limits))
+}
+
 fn export_pages_for_cli(
     cli: &Cli,
     issues: &[bvr::model::Issue],
     output_dir: &Path,
     options: &bvr::export_pages::ExportPagesOptions,
     context: &[PagesHistorySnapshot],
+    source_provenance: Option<&SourceProvenance>,
+    store_consistency: Option<&StoreConsistencyReport>,
 ) -> bvr::Result<bvr::export_pages::ExportPagesSummary> {
     if !options.include_history {
-        return bvr::export_pages::export_pages_bundle(issues, output_dir, options);
+        return bvr::export_pages::export_pages_bundle_with_context(
+            issues,
+            output_dir,
+            options,
+            &BTreeMap::new(),
+            source_provenance,
+            store_consistency,
+        );
     }
     let mut scan = GitHistoryScan::default();
     let mut histories = BTreeMap::new();
@@ -3814,7 +3947,14 @@ fn export_pages_for_cli(
             cli.history_since.as_deref(),
         )?);
     }
-    bvr::export_pages::export_pages_bundle_with_history(issues, output_dir, options, &histories)
+    bvr::export_pages::export_pages_bundle_with_context(
+        issues,
+        output_dir,
+        options,
+        &histories,
+        source_provenance,
+        store_consistency,
+    )
 }
 
 fn pages_history_aliases(
@@ -6266,10 +6406,21 @@ fn render_report_template(
         .map_err(|error| format!("render export template: {error}"))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn render_export_report(
     issues: &[bvr::model::Issue],
     format: &str,
     include_graph: bool,
+) -> Result<String, String> {
+    render_export_report_with_provenance(issues, format, include_graph, None, None)
+}
+
+fn render_export_report_with_provenance(
+    issues: &[bvr::model::Issue],
+    format: &str,
+    include_graph: bool,
+    source_provenance: Option<&SourceProvenance>,
+    store_consistency: Option<&StoreConsistencyReport>,
 ) -> Result<String, String> {
     match (format, include_graph) {
         ("csv", true) => {
@@ -6291,7 +6442,11 @@ fn render_export_report(
     let edges = build_graph_edges(issues);
     match format {
         "markdown" => {
-            let mut report = bvr::export_md::generate_markdown_report(issues);
+            let mut report = bvr::export_md::generate_markdown_report_with_provenance(
+                issues,
+                source_provenance,
+                store_consistency,
+            );
             if include_graph {
                 report.push_str("\n## Dependency Graph\n\n```mermaid\n");
                 report.push_str(&generate_mermaid(issues, &edges));
@@ -6313,6 +6468,14 @@ fn render_export_report(
                 "issue_count": issues.len(),
                 "issues": issues,
             });
+            if let Some(provenance) = source_provenance {
+                payload["source_provenance"] =
+                    serde_json::to_value(provenance).map_err(|error| error.to_string())?;
+            }
+            if let Some(consistency) = store_consistency {
+                payload["store_consistency"] =
+                    serde_json::to_value(consistency).map_err(|error| error.to_string())?;
+            }
             if let Some(graph) = graph {
                 payload["graph"] = graph;
             }
@@ -7674,6 +7837,8 @@ fn print_robot_help() {
     println!("  --robot-impact-network <bead> Build causal impact network");
     println!("  --robot-causality <bead>  Build causality chain for a bead");
     println!("  --robot-drift             Compare current state to saved baseline");
+    println!("  --robot-consistency       Read-only JSONL-vs-SQLite provenance and consistency check");
+    println!("  --check-consistency       Attach bounded store consistency diagnostics to robot/TUI/export outputs");
     println!("  --robot-search            Search beads (--search <query>)");
     println!("  --robot-recipes           List available recipe filters");
     println!("  --profile-startup         Output detailed startup timing profile");
@@ -7699,6 +7864,14 @@ fn print_robot_help() {
     println!("  --as-of <ref>             View state at point in time (commit, tag, date)");
     println!("  --force-full-analysis     Compute all metrics regardless of graph size");
     println!("  --stats                   Show format token estimates on stderr");
+}
+
+#[derive(Debug, Serialize)]
+struct RobotConsistencyOutput {
+    #[serde(flatten)]
+    envelope: bvr::robot::RobotEnvelope,
+    #[serde(flatten)]
+    report: StoreConsistencyReport,
 }
 
 #[derive(Debug, Serialize)]

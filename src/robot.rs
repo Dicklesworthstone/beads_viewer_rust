@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
@@ -11,6 +12,7 @@ use toon::options::KeyFoldingMode;
 use crate::Result;
 use crate::cli::OutputFormat;
 use crate::model::Issue;
+use crate::store_consistency::{SourceProvenance, StoreConsistencyReport};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RobotEnvelope {
@@ -124,12 +126,78 @@ pub fn emit<T: Serialize>(format: OutputFormat, payload: &T) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default)]
+struct RobotSourceContext {
+    source_provenance: Option<SourceProvenance>,
+    store_consistency: Option<StoreConsistencyReport>,
+}
+
+thread_local! {
+    static ROBOT_SOURCE_CONTEXT: RefCell<RobotSourceContext> = RefCell::new(RobotSourceContext::default());
+}
+
+/// RAII guard that attaches read-only source provenance and optional
+/// consistency diagnostics to issue-backed robot payloads emitted on this
+/// thread, restoring the previous state on drop.
+pub struct RobotSourceContextGuard {
+    previous: RobotSourceContext,
+}
+
+impl Drop for RobotSourceContextGuard {
+    fn drop(&mut self) {
+        ROBOT_SOURCE_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = std::mem::take(&mut self.previous);
+        });
+    }
+}
+
+#[must_use]
+pub fn set_robot_source_context(
+    source_provenance: Option<SourceProvenance>,
+    store_consistency: Option<StoreConsistencyReport>,
+) -> RobotSourceContextGuard {
+    let previous = ROBOT_SOURCE_CONTEXT.with(|slot| {
+        std::mem::replace(
+            &mut *slot.borrow_mut(),
+            RobotSourceContext {
+                source_provenance,
+                store_consistency,
+            },
+        )
+    });
+    RobotSourceContextGuard { previous }
+}
+
 pub fn emit_with_stats<T: Serialize>(
     format: OutputFormat,
     payload: &T,
     show_stats: bool,
 ) -> Result<()> {
-    let rendered = render_payload(format, payload)?;
+    ROBOT_SOURCE_CONTEXT.with(|slot| {
+        let ctx = slot.borrow();
+        emit_with_stats_and_context(
+            format,
+            payload,
+            show_stats,
+            ctx.source_provenance.as_ref(),
+            ctx.store_consistency.as_ref(),
+        )
+    })
+}
+
+pub fn emit_with_stats_and_context<T: Serialize>(
+    format: OutputFormat,
+    payload: &T,
+    show_stats: bool,
+    source_provenance: Option<&SourceProvenance>,
+    store_consistency: Option<&StoreConsistencyReport>,
+) -> Result<()> {
+    let rendered = render_payload_with_context(
+        format,
+        payload,
+        source_provenance,
+        store_consistency,
+    )?;
     print_output(&rendered.output);
     if show_stats {
         print_format_stats(&rendered.json_for_stats, rendered.toon_for_stats.as_deref());
@@ -197,7 +265,17 @@ fn parse_toon_key_folding_mode(raw: &str) -> Option<KeyFoldingMode> {
 }
 
 fn render_payload<T: Serialize>(format: OutputFormat, payload: &T) -> Result<RenderedPayload> {
+    render_payload_with_context(format, payload, None, None)
+}
+
+fn render_payload_with_context<T: Serialize>(
+    format: OutputFormat,
+    payload: &T,
+    source_provenance: Option<&SourceProvenance>,
+    store_consistency: Option<&StoreConsistencyReport>,
+) -> Result<RenderedPayload> {
     let mut value = serde_json::to_value(payload)?;
+    attach_source_context(&mut value, source_provenance, store_consistency)?;
 
     match format {
         OutputFormat::Json => {
@@ -221,6 +299,38 @@ fn render_payload<T: Serialize>(format: OutputFormat, payload: &T) -> Result<Ren
             })
         }
     }
+}
+
+fn attach_source_context(
+    value: &mut Value,
+    source_provenance: Option<&SourceProvenance>,
+    store_consistency: Option<&StoreConsistencyReport>,
+) -> Result<()> {
+    let Some(object) = value.as_object_mut() else {
+        return Ok(());
+    };
+    if !object.contains_key("data_hash") {
+        return Ok(());
+    }
+    if let Some(provenance) = source_provenance
+        && !object.contains_key("source_provenance")
+        && !object.contains_key("provenance")
+    {
+        object.insert(
+            "source_provenance".to_string(),
+            serde_json::to_value(provenance)?,
+        );
+    }
+    if let Some(consistency) = store_consistency
+        && !object.contains_key("store_consistency")
+        && !object.contains_key("check_complete")
+    {
+        object.insert(
+            "store_consistency".to_string(),
+            serde_json::to_value(consistency)?,
+        );
+    }
+    Ok(())
 }
 
 fn encode_json(value: &Value) -> Result<String> {
@@ -346,6 +456,7 @@ fn implemented_robot_command_names() -> &'static [&'static str] {
         "robot-impact-network",
         "robot-causality",
         "robot-drift",
+        "robot-consistency",
         "robot-search",
         "robot-recipes",
         "robot-economics",
@@ -801,6 +912,31 @@ fn robot_command_docs() -> BTreeMap<&'static str, CmdDoc> {
             },
         ),
         (
+            "robot-consistency",
+            CmdDoc {
+                flag: "--robot-consistency",
+                description: "Run a bounded, read-only JSONL-vs-SQLite source provenance and consistency check without rewriting either store.",
+                key_fields: vec![
+                    "status",
+                    "check_complete",
+                    "divergent",
+                    "read_only",
+                    "provenance",
+                    "only_in_jsonl",
+                    "only_in_sqlite",
+                    "status_conflicts",
+                    "dependency_conflicts",
+                    "diagnostics",
+                    "remediation_hints",
+                ],
+                params: vec![
+                    "--consistency-timeout-ms <ms>",
+                    "--consistency-max-issues <n>",
+                ],
+                needs_issues: true,
+            },
+        ),
+        (
             "robot-search",
             CmdDoc {
                 flag: "--robot-search",
@@ -890,7 +1026,7 @@ fn robot_exit_codes() -> Value {
     serde_json::json!({
         "0": "Success",
         "1": "Error (general failure, drift critical)",
-        "2": "Invalid arguments or drift warning",
+        "2": "Invalid arguments, drift warning, or store consistency divergence/incomplete check",
     })
 }
 
@@ -1286,6 +1422,14 @@ pub fn generate_robot_schemas() -> RobotSchemas {
             "version": {
                 "type": "string",
                 "description": "bvr version that generated this output",
+            },
+            "source_provenance": {
+                "type": "object",
+                "description": "Read-only metadata describing the chosen issue store snapshot and any detected peer store",
+            },
+            "store_consistency": {
+                "type": "object",
+                "description": "Optional bounded read-only JSONL-vs-SQLite consistency check attached via --check-consistency",
             },
         },
         "required": ["generated_at", "data_hash"],
@@ -2265,6 +2409,120 @@ pub fn generate_robot_schemas() -> RobotSchemas {
                         "required": ["id", "due_date", "days_until_due", "is_overdue", "is_blocked"],
                     },
                 },
+            }),
+        ),
+    );
+    commands.insert(
+        "robot-consistency".to_string(),
+        versioned_simple_command_schema(
+            "Robot Store Consistency Output",
+            "Bounded read-only JSONL-vs-SQLite source provenance and store consistency diagnostics.",
+            serde_json::json!({
+                "generated_at": schema_prop_dt(),
+                "data_hash": schema_prop("string"),
+                "status": {
+                    "type": "string",
+                    "enum": [
+                        "verified_match",
+                        "divergent",
+                        "jsonl_only",
+                        "sqlite_only",
+                        "not_applicable",
+                        "unstable",
+                        "unavailable",
+                        "incomplete",
+                    ],
+                },
+                "check_complete": schema_prop("boolean"),
+                "divergent": schema_prop("boolean"),
+                "read_only": schema_prop("boolean"),
+                "provenance": {
+                    "type": "object",
+                    "properties": {
+                        "selected": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["jsonl", "sqlite", "dolt", "workspace", "git_history"]},
+                                "path": schema_prop("string"),
+                                "size_bytes": schema_prop_count(),
+                                "modified_at": schema_prop_dt(),
+                                "wal_present": schema_prop("boolean"),
+                                "wal_size_bytes": schema_prop_count(),
+                                "issue_count": schema_prop_count(),
+                                "data_hash": schema_prop("string"),
+                            },
+                            "required": ["kind", "path"],
+                        },
+                        "peer": {"type": "object"},
+                        "selection_reason": schema_prop("string"),
+                        "read_only": schema_prop("boolean"),
+                        "beads_dir": schema_prop("string"),
+                        "data_source_mode": schema_prop("string"),
+                    },
+                    "required": ["selected", "selection_reason", "read_only"],
+                },
+                "incomplete_reason": schema_prop("string"),
+                "jsonl_issue_count": schema_prop_count(),
+                "sqlite_issue_count": schema_prop_count(),
+                "only_in_jsonl_count": schema_prop_count(),
+                "only_in_sqlite_count": schema_prop_count(),
+                "status_conflict_count": schema_prop_count(),
+                "dependency_conflict_count": schema_prop_count(),
+                "other_conflict_count": schema_prop_count(),
+                "only_in_jsonl": {"type": "array", "items": schema_prop("string")},
+                "only_in_sqlite": {"type": "array", "items": schema_prop("string")},
+                "status_conflicts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": schema_prop("string"),
+                            "jsonl_status": schema_prop("string"),
+                            "sqlite_status": schema_prop("string"),
+                        },
+                        "required": ["id", "jsonl_status", "sqlite_status"],
+                    },
+                },
+                "dependency_conflicts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": schema_prop("string"),
+                            "jsonl_dependencies": {"type": "array", "items": schema_prop("string")},
+                            "sqlite_dependencies": {"type": "array", "items": schema_prop("string")},
+                            "only_in_jsonl": {"type": "array", "items": schema_prop("string")},
+                            "only_in_sqlite": {"type": "array", "items": schema_prop("string")},
+                        },
+                        "required": ["id", "jsonl_dependencies", "sqlite_dependencies", "only_in_jsonl", "only_in_sqlite"],
+                    },
+                },
+                "other_conflicts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": schema_prop("string"),
+                            "field": schema_prop("string"),
+                            "jsonl_value": schema_prop("string"),
+                            "sqlite_value": schema_prop("string"),
+                        },
+                        "required": ["id", "field", "jsonl_value", "sqlite_value"],
+                    },
+                },
+                "bounds": {
+                    "type": "object",
+                    "properties": {
+                        "max_duration_ms": schema_prop_count(),
+                        "max_issues": schema_prop_count(),
+                        "max_jsonl_bytes": schema_prop_count(),
+                        "max_diagnostics": schema_prop_count(),
+                        "truncated": schema_prop("boolean"),
+                    },
+                    "required": ["max_duration_ms", "max_issues", "max_jsonl_bytes", "max_diagnostics", "truncated"],
+                },
+                "diagnostics": {"type": "array", "items": schema_prop("string")},
+                "remediation_hints": {"type": "array", "items": schema_prop("string")},
             }),
         ),
     );
