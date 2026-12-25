@@ -31,6 +31,12 @@ cargo install --git https://github.com/Dicklesworthstone/beads_viewer_rust.git b
 
 For Linux x86-64 machines without Rust, use the [prebuilt release archive](#linux-x86-64-release-archive-no-rust-required).
 
+### Companion skill
+
+The [beads-bv skill](https://jeffreys-skills.md/skills/beads-bv?utm_source=github&utm_campaign=beads_viewer_rust) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to pick the next task, find bottlenecks and track dependencies with bv and br.
+It needs a paid subscription; bvr works without it.
+
 ## TL;DR
 
 **The Problem:** issue backlogs are easy to store but hard to prioritize. Once dependencies, blockers, stale work, cross-label bottlenecks, workspace layouts, and git history enter the picture, manual sorting or ad-hoc `jq` scripts stop being trustworthy.
