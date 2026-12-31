@@ -17785,7 +17785,7 @@ impl BvrApp {
         // Sprint action commands
         lines.push(String::new());
         lines.push(" ─── Sprint Actions ───".to_string());
-        lines.push(format!(" Claim next:  br update <id> --status=in_progress"));
+        lines.push(format!(" Claim next:  br update <id> --claim"));
         lines.push(format!(" Close issue: br close <id> --reason \"done\""));
         if !sprint.bead_ids.is_empty() {
             let first_open = self
@@ -17794,9 +17794,7 @@ impl BvrApp {
                 .find(|(_, i)| i.is_open_like())
                 .map(|(_, i)| i.id.clone());
             if let Some(next_id) = first_open {
-                lines.push(format!(
-                    " Suggested:   br update {next_id} --status=in_progress"
-                ));
+                lines.push(format!(" Suggested:   br update {next_id} --claim"));
             }
         }
 
@@ -33426,7 +33424,7 @@ mod tests {
                         priority: 1,
                         score: 5.0,
                         unblocks: Vec::new(),
-                        claim_command: "br update A --status=in_progress".to_string(),
+                        claim_command: "br update A --claim".to_string(),
                         show_command: "br show A".to_string(),
                     }],
                 },
@@ -33440,7 +33438,7 @@ mod tests {
                         priority: 1,
                         score: 4.0,
                         unblocks: Vec::new(),
-                        claim_command: "br update B --status=in_progress".to_string(),
+                        claim_command: "br update B --claim".to_string(),
                         show_command: "br show B".to_string(),
                     }],
                 },
@@ -33481,7 +33479,7 @@ mod tests {
                         priority: 1,
                         score: 5.0,
                         unblocks: Vec::new(),
-                        claim_command: "br update A --status=in_progress".to_string(),
+                        claim_command: "br update A --claim".to_string(),
                         show_command: "br show A".to_string(),
                     },
                     crate::analysis::plan::ExecutionItem {
@@ -33491,7 +33489,7 @@ mod tests {
                         priority: 1,
                         score: 4.0,
                         unblocks: Vec::new(),
-                        claim_command: "br update B --status=in_progress".to_string(),
+                        claim_command: "br update B --claim".to_string(),
                         show_command: "br show B".to_string(),
                     },
                 ],

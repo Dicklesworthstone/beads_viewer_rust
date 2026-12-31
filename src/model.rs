@@ -267,10 +267,11 @@ impl Issue {
         }
     }
 
-    /// `br update <id> --status=in_progress`, workspace-aware.
+    /// `br update <id> --claim`, workspace-aware. `--claim` sets the assignee as
+    /// well as the status, so br refuses a second agent's claim of the same issue.
     #[must_use]
     pub fn claim_command(&self) -> String {
-        self.tracker_command("", "update {id} --status=in_progress")
+        self.tracker_command("", "update {id} --claim")
     }
 
     /// `br show <id>`, workspace-aware.
@@ -372,7 +373,7 @@ pub fn shell_quote(value: &str) -> String {
 #[must_use]
 pub fn claim_command_for(issues: &[Issue], id: &str) -> String {
     issues.iter().find(|issue| issue.id == id).map_or_else(
-        || format!("br update {} --status=in_progress", shell_quote(id)),
+        || format!("br update {} --claim", shell_quote(id)),
         Issue::claim_command,
     )
 }
@@ -641,10 +642,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(plain.local_id(), "bd-12");
-        assert_eq!(
-            plain.claim_command(),
-            "br update bd-12 --status=in_progress"
-        );
+        assert_eq!(plain.claim_command(), "br update bd-12 --claim");
         assert_eq!(plain.show_command(), "br show bd-12");
 
         let workspace = Issue {
@@ -656,7 +654,7 @@ mod tests {
         assert_eq!(workspace.local_id(), "bd-12");
         assert_eq!(
             workspace.claim_command(),
-            "cd '/work/my api' && br update bd-12 --status=in_progress"
+            "cd '/work/my api' && br update bd-12 --claim"
         );
         assert_eq!(
             workspace.tracker_command("CI=1", "show {id} --json"),

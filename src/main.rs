@@ -11368,7 +11368,7 @@ mod tests {
             );
             assert_eq!(
                 um.claim_command,
-                format!("br update {} --status=in_progress", um.id),
+                format!("br update {} --claim", um.id),
                 "claim_command must be pre-baked",
             );
         }

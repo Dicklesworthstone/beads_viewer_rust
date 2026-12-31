@@ -175,7 +175,7 @@ jq '.quick_ref.top_picks' triage.json
 jq '.blockers_to_clear | map({id, title, unblocks})' triage.json
 
 # Claim top pick
-jq -r '.recommendations[0] | "br update \(.id) --status=in_progress"' triage.json
+jq -r '.recommendations[0] | "br update \(.id) --claim"' triage.json
 ```
 
 ## Insights Data (insights.json)
@@ -276,7 +276,7 @@ mod tests {
                 assignee: String::new(),
                 defer_until: None,
                 claimable: false,
-                claim_command: "br update A-1 --status=in_progress".to_string(),
+                claim_command: "br update A-1 --claim".to_string(),
                 show_command: "br show A-1".to_string(),
                 breakdown: None,
             }],
@@ -321,7 +321,7 @@ mod tests {
                 },
             },
             commands: crate::analysis::triage::TriageCommands {
-                claim_top: Some("br update A-1 --status=in_progress".to_string()),
+                claim_top: Some("br update A-1 --claim".to_string()),
                 show_top: Some("br show A-1".to_string()),
                 list_ready: "br ready".to_string(),
                 list_blocked: "br list --status open --where blocked=true".to_string(),

@@ -3104,7 +3104,7 @@ esac
             let quoted_path = bvr::model::shell_quote(&repo_path.to_string_lossy());
             assert_eq!(
                 recommendation["claim_command"],
-                format!("cd {quoted_path} && br update LIVE-1 --status=in_progress")
+                format!("cd {quoted_path} && br update LIVE-1 --claim")
             );
             assert_eq!(
                 recommendation["show_command"],

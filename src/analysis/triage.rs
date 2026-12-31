@@ -917,7 +917,7 @@ pub fn compute_triage(
     let claim_top = top_picks
         .first()
         .and_then(|pick| lookups.issue_by_id.get(pick.id.as_str()))
-        .map(|issue| issue.tracker_command("CI=1", "update {id} --status in_progress --json"));
+        .map(|issue| issue.tracker_command("CI=1", "update {id} --claim --json"));
     let show_top = top_picks
         .first()
         .and_then(|pick| lookups.issue_by_id.get(pick.id.as_str()))
@@ -1749,7 +1749,7 @@ mod tests {
             }
             assert_eq!(
                 result.commands.claim_top.as_deref(),
-                Some("CI=1 br update bd-ready1 --status in_progress --json"),
+                Some("CI=1 br update bd-ready1 --claim --json"),
                 "status {status:?}"
             );
         }

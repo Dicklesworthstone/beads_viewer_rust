@@ -3327,15 +3327,9 @@ mod tests {
         let mut issues = vec![issue("api-12"), issue("bd-7")];
         namespace_workspace_issues(&mut issues, "api-", "api", &[]);
         assert_eq!(issues[0].id, "api-12");
-        assert_eq!(
-            issues[0].claim_command(),
-            "br update api-12 --status=in_progress"
-        );
+        assert_eq!(issues[0].claim_command(), "br update api-12 --claim");
         assert_eq!(issues[1].id, "api-bd-7");
-        assert_eq!(
-            issues[1].claim_command(),
-            "br update bd-7 --status=in_progress"
-        );
+        assert_eq!(issues[1].claim_command(), "br update bd-7 --claim");
 
         // A dashless prefix must not turn the ID into `-12`, which br would
         // parse as a flag.

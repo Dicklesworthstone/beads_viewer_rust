@@ -428,7 +428,7 @@ br ready              # Show issues ready to work (no blockers)
 br list --status=open # All open issues
 br show <id>          # Full issue details with dependencies
 br create --title="..." --type=task --priority=2
-br update <id> --status=in_progress
+br update <id> --claim # Claim: you become the assignee, status in_progress
 br close <id> --reason "Completed"
 br close <id1> <id2>  # Close multiple issues at once
 br sync --flush-only  # Export to JSONL (NO git operations)
@@ -437,7 +437,7 @@ br sync --flush-only  # Export to JSONL (NO git operations)
 ### Workflow Pattern
 
 1. **Start**: Run `br ready` to find actionable work
-2. **Claim**: Use `br update <id> --status=in_progress`
+2. **Claim**: Use `br update <id> --claim` (add `--actor <name>` when agents share one user account)
 3. **Work**: Implement the task
 4. **Complete**: Use `br close <id> --reason "..."`
 5. **Sync**: Run `br sync --flush-only` then manually commit

@@ -849,7 +849,7 @@ static PAGES: &[Page] = &[
             Element::Section("Agent Workflow"),
             Element::Bullet(&[
                 "Call: bvr --robot-next",
-                "Claim: br update ID --status=in_progress",
+                "Claim: br update ID --claim",
                 "Work: Do the implementation",
                 "Complete: br close ID",
                 "Repeat",
@@ -876,7 +876,7 @@ static PAGES: &[Page] = &[
             Element::Bullet(&[
                 "Enter: View full details",
                 "g: See dependency graph",
-                "br update ID --status=in_progress",
+                "br update ID --claim",
             ]),
             Element::Spacer(1),
             Element::Section("Step 3: Create Sub-Tasks"),
@@ -984,7 +984,7 @@ static PAGES: &[Page] = &[
             Element::Bullet(&[
                 "Find: filters (o/r) and search (/)",
                 "Review: Enter for details, g for graph",
-                "Claim: br update ID --status=in_progress",
+                "Claim: br update ID --claim",
                 "Complete: br close ID && br sync",
             ]),
         ],
