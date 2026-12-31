@@ -1,8 +1,11 @@
 use std::cell::Cell;
+#[cfg(test)]
+use std::cell::RefCell;
 #[cfg(not(test))]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+#[cfg(not(test))]
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -19990,6 +19993,7 @@ fn max_metric_value(metrics: &std::collections::HashMap<String, f64>) -> f64 {
     metrics.values().copied().fold(0.0_f64, f64::max).max(1e-9)
 }
 
+#[cfg(not(test))]
 fn run_command_with_stdin(program: &str, args: &[&str], input: &str) -> bool {
     let Ok(mut child) = std::process::Command::new(program)
         .args(args)
@@ -20022,6 +20026,22 @@ fn run_command(program: &str, args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+// Test builds record what the app would open or copy (see the `#[cfg(test)]`
+// versions below) so `cargo test` never starts a browser or replaces the
+// desktop clipboard.
+#[cfg(test)]
+thread_local! {
+    static OPENED_URLS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static COPIED_TEXTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn copy_text_to_clipboard(text: &str) -> bool {
+    COPIED_TEXTS.with(|texts| texts.borrow_mut().push(text.to_string()));
+    true
+}
+
+#[cfg(not(test))]
 fn copy_text_to_clipboard(text: &str) -> bool {
     run_command_with_stdin("wl-copy", &[], text)
         || run_command_with_stdin("xclip", &["-selection", "clipboard"], text)
@@ -20030,6 +20050,13 @@ fn copy_text_to_clipboard(text: &str) -> bool {
         || run_command_with_stdin("clip.exe", &[], text)
 }
 
+#[cfg(test)]
+fn open_url_in_browser(url: &str) -> bool {
+    OPENED_URLS.with(|urls| urls.borrow_mut().push(url.to_string()));
+    true
+}
+
+#[cfg(not(test))]
 fn open_url_in_browser(url: &str) -> bool {
     if cfg!(target_os = "windows") {
         run_command("cmd", &["/C", "start", "", url])
@@ -22504,6 +22531,16 @@ mod tests {
             changed_beads: true,
             changed_non_beads: true,
         }
+    }
+
+    /// URLs this test's app asked to open, in order (drained).
+    fn take_opened_urls() -> Vec<String> {
+        super::OPENED_URLS.with(|urls| std::mem::take(&mut *urls.borrow_mut()))
+    }
+
+    /// Texts this test's app put on the clipboard, in order (drained).
+    fn take_copied_texts() -> Vec<String> {
+        super::COPIED_TEXTS.with(|texts| std::mem::take(&mut *texts.borrow_mut()))
     }
 
     fn history_app_with_git_cache(view_mode: HistoryViewMode, selected: usize) -> BvrApp {
@@ -29232,11 +29269,11 @@ mod tests {
 
         app.update(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
 
-        assert!(
-            !app.status_msg.is_empty(),
-            "expected click to trigger open-link status"
+        assert_eq!(app.status_msg, "Opened external issue reference");
+        assert_eq!(
+            take_opened_urls(),
+            vec!["https://github.com/org/repo/issues/42".to_string()]
         );
-        assert_ne!(app.status_msg, "No external issue reference");
     }
 
     #[test]
@@ -29248,11 +29285,11 @@ mod tests {
 
         app.update(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
 
-        assert!(
-            !app.status_msg.is_empty(),
-            "expected click to trigger open-link status"
+        assert_eq!(app.status_msg, "Opened external issue reference");
+        assert_eq!(
+            take_opened_urls(),
+            vec!["https://github.com/org/repo/issues/42".to_string()]
         );
-        assert_ne!(app.status_msg, "No external issue reference");
     }
 
     #[test]
@@ -29268,6 +29305,10 @@ mod tests {
             app.status_msg.is_empty(),
             "expected non-link click to stay inert, got {:?}",
             app.status_msg
+        );
+        assert!(
+            take_opened_urls().is_empty(),
+            "a non-link click opens nothing"
         );
     }
 
@@ -29697,11 +29738,11 @@ mod tests {
 
         app.update(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
 
-        assert!(
-            !app.status_msg.is_empty(),
-            "expected click to trigger open-link status"
+        assert_eq!(app.status_msg, "Opened external issue reference");
+        assert_eq!(
+            take_opened_urls(),
+            vec!["https://github.com/org/repo/issues/42".to_string()]
         );
-        assert_ne!(app.status_msg, "No external issue reference");
     }
 
     #[test]
@@ -29725,11 +29766,15 @@ mod tests {
 
         app.update(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
 
-        assert!(
-            !app.history_status_msg.is_empty(),
-            "expected click to trigger history open status"
+        assert_eq!(app.history_status_msg, "Opened aaaa111 in browser");
+        assert_eq!(
+            take_opened_urls(),
+            vec!["https://github.com/org/repo/commit/aaaa1111".to_string()]
         );
-        assert_ne!(app.history_status_msg, "No commit selected");
+        assert!(
+            take_copied_texts().is_empty(),
+            "a left click opens, it does not copy"
+        );
     }
 
     #[test]
@@ -29758,6 +29803,10 @@ mod tests {
             "expected right-click to trigger history copy status"
         );
         assert_ne!(app.history_status_msg, "No commit selected");
+        assert!(
+            take_opened_urls().is_empty(),
+            "a right click copies, it does not open"
+        );
     }
 
     #[test]
