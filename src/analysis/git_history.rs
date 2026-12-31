@@ -387,9 +387,15 @@ impl GitHistoryScan {
         command
     }
 
-    fn check_output_lengths(&self, operation: &str, stdout: u64, stderr: u64) -> Result<()> {
+    fn check_output_lengths(
+        &self,
+        operation: &str,
+        stdout: u64,
+        stderr: u64,
+        max_stdout: u64,
+    ) -> Result<()> {
         for (stream, bytes, limit) in [
-            ("stdout", stdout, self.limits.max_stdout),
+            ("stdout", stdout, max_stdout),
             ("stderr", stderr, self.limits.max_stderr),
         ] {
             if bytes > limit {
@@ -416,6 +422,7 @@ impl GitHistoryScan {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wait_for_command(
         &self,
         child: &mut Child,
@@ -424,13 +431,14 @@ impl GitHistoryScan {
         operation: &str,
         started: Instant,
         command_timeout: Duration,
+        max_stdout: u64,
     ) -> Result<(ExitStatus, u64, u64)> {
         loop {
             self.check_progress()?;
             let status = child.try_wait()?;
             let stdout_len = stdout.metadata()?.len();
             let stderr_len = stderr.metadata()?.len();
-            self.check_output_lengths(operation, stdout_len, stderr_len)?;
+            self.check_output_lengths(operation, stdout_len, stderr_len, max_stdout)?;
             if started.elapsed() >= command_timeout {
                 return Err(history_error(
                     std::io::ErrorKind::TimedOut,
@@ -453,9 +461,21 @@ impl GitHistoryScan {
 
     fn run_with_timeout(
         &mut self,
+        command: Command,
+        operation: &str,
+        command_timeout: Duration,
+    ) -> Result<GitHistoryOutput> {
+        self.run_with_limits(command, operation, command_timeout, self.limits.max_stdout)
+    }
+
+    /// `max_stdout` caps this command's standard output; the request-wide
+    /// output budget applies as well.
+    fn run_with_limits(
+        &mut self,
         mut command: Command,
         operation: &str,
         command_timeout: Duration,
+        max_stdout: u64,
     ) -> Result<GitHistoryOutput> {
         self.check_progress()?;
         // Private files avoid unbounded in-memory output and pipe readers that
@@ -490,6 +510,7 @@ impl GitHistoryScan {
             operation,
             started,
             command_timeout,
+            max_stdout,
         ) {
             Ok(completed) => completed,
             Err(error) => {
@@ -721,7 +742,13 @@ impl GitHistoryScan {
         self.check_timeline_result_size(result_bytes)?;
         let mut command = self.command(repo);
         command.args(["cat-file", "blob", &entry.oid]);
-        let output = self.run(command, "git cat-file timeline blob")?;
+        // The size was checked against `max_bytes` above; the read may print no more.
+        let output = self.run_with_limits(
+            command,
+            "git cat-file timeline blob",
+            self.limits.command_timeout,
+            size,
+        )?;
         if !output.status.success() {
             return Err(Self::command_error("git cat-file timeline blob", &output));
         }
@@ -904,7 +931,17 @@ impl GitHistoryScan {
         // Walk a contiguous first-parent window. Filtering Git's patch stream
         // by date would omit intermediate edits when commit clocks differ.
         command.arg(&revision).arg("--").arg(&source);
-        let output = self.run_with_timeout(command, "git log timeline", self.limits.log_timeout)?;
+        // No per-command cap here: a commit that rewrites most lines of a large
+        // JSONL file prints the whole file twice, and that one patch can outgrow
+        // the cap while the request stays inside its budget (#45). The
+        // request-wide output budget still bounds what is read into memory, and
+        // its error names --history-limit.
+        let output = self.run_with_limits(
+            command,
+            "git log timeline",
+            self.limits.log_timeout,
+            u64::MAX,
+        )?;
         if !output.status.success() {
             return Err(Self::command_error("git log timeline", &output));
         }
@@ -912,8 +949,14 @@ impl GitHistoryScan {
             return Ok(BTreeMap::new());
         }
         let result_bytes = self.result_bytes;
+        let snapshot_budget = self.limits.max_output.saturating_sub(self.output_bytes);
         let result = self
-            .timeline_blob(repo, &source, &revision, self.limits.max_stdout as usize)
+            .timeline_blob(
+                repo,
+                &source,
+                &revision,
+                usize::try_from(snapshot_budget).unwrap_or(usize::MAX),
+            )
             .and_then(|blob| {
                 self.parse_timeline_log(
                     repo,
@@ -3679,6 +3722,70 @@ mod tests {
         );
         assert!(error.to_string().contains("request cancelled"));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// #45: a commit that rewrites every line prints the file twice. The
+    /// timeline draws on the request budget, not the per-command cap, and a
+    /// request that outgrows its budget still stops with a hint.
+    #[test]
+    fn timeline_reads_a_patch_and_snapshot_larger_than_the_per_command_cap() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        run_history_git(root, &["init"], "2024-01-01T00:00:00Z");
+        let path = "issues.jsonl";
+        let snapshot = |description: &str| {
+            let mut rows = String::new();
+            for n in 0..200 {
+                let row = serde_json::json!({
+                    "id": format!("bd-{n}"), "title": format!("Issue {n}"),
+                    "status": "open", "description": format!("{description} {n}"),
+                });
+                rows.push_str(&row.to_string());
+                rows.push('\n');
+            }
+            rows
+        };
+        commit_timeline_snapshot(
+            root,
+            path,
+            &snapshot("first draft"),
+            "2024-01-01T00:00:00Z",
+            "add issues",
+        );
+        let rewritten = snapshot("second draft");
+        let head = commit_timeline_snapshot(
+            root,
+            path,
+            &rewritten,
+            "2024-01-02T00:00:00Z",
+            "rewrite every description",
+        );
+        let aliases = (0..200)
+            .map(|n| (format!("bd-{n}"), format!("bd-{n}")))
+            .collect::<BTreeMap<_, _>>();
+        // Both the snapshot and the last patch (every line out and back in)
+        // are larger than this per-command cap.
+        let cap = (rewritten.len() / 2) as u64;
+
+        let mut scan = GitHistoryScan::default();
+        scan.limits.max_stdout = cap;
+        let histories = scan
+            .load_timeline(root, Path::new(path), &head, &aliases, 1, None)
+            .expect("the request budget covers the patch");
+        assert_eq!(histories.len(), 200);
+        assert_eq!(timeline_kinds(&histories["bd-7"]), ["modified"]);
+
+        let mut scan = GitHistoryScan::default();
+        scan.limits.max_stdout = cap;
+        scan.limits.max_output = rewritten.len() as u64;
+        let error = scan
+            .load_timeline(root, Path::new(path), &head, &aliases, 1, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("request output exceeded") && error.contains("reduce --history-limit"),
+            "{error}"
+        );
     }
 
     #[cfg(unix)]
