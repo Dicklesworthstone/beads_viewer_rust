@@ -1002,6 +1002,7 @@ fn read_jsonl_summaries_bounded(
             });
         };
         issue.status = issue.normalized_status();
+        issue.repair_timestamps();
         if issue.validate().is_err() {
             continue;
         }

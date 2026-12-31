@@ -1280,6 +1280,7 @@ fn parse_bd_export(mut reader: impl BufRead) -> BdSnapshotResult {
         let mut issue: Issue = serde_json::from_value(record)
             .map_err(|error| format!("invalid issue on JSONL line {line_no}: {error}"))?;
         issue.status = issue.normalized_status();
+        issue.repair_timestamps();
         issue
             .validate()
             .map_err(|error| format!("invalid issue on JSONL line {line_no}: {error}"))?;
@@ -2081,6 +2082,7 @@ pub fn load_issues_from_file(path: &Path) -> Result<Vec<Issue>> {
         match serde_json::from_str::<Issue>(trimmed) {
             Ok(mut issue) => {
                 issue.status = issue.normalized_status();
+                issue.repair_timestamps();
                 if let Err(error) = issue.validate() {
                     warn(format!(
                         "skipping invalid issue on line {line_no} in {}: {error}",
@@ -2117,6 +2119,7 @@ pub fn parse_issues_from_text(text: &str) -> Result<Vec<Issue>> {
         match serde_json::from_str::<Issue>(trimmed) {
             Ok(mut issue) => {
                 issue.status = issue.normalized_status();
+                issue.repair_timestamps();
                 if let Err(error) = issue.validate() {
                     warn(format!(
                         "skipping invalid issue on line {}: {error}",
@@ -2247,6 +2250,34 @@ mod tests {
         assert_eq!(issues.len(), 2);
         assert_eq!(issues[0].id, "A");
         assert_eq!(issues[1].dependencies.len(), 1);
+    }
+
+    /// A blocker whose `updated_at` precedes its `created_at` (a skewed
+    /// writer clock) loads with `updated_at` raised to `created_at`, as `br`
+    /// imports it, so its dependent stays blocked (#42). Every JSONL reader
+    /// applies the same repair.
+    #[test]
+    fn clock_skewed_blocker_loads_and_keeps_its_dependent_blocked() {
+        let jsonl = concat!(
+            r#"{"id":"B","title":"Blocker","status":"open","issue_type":"task","priority":1,"created_at":"2026-03-12T13:00:00Z","updated_at":"2026-03-12T11:41:23Z"}"#,
+            "\n",
+            r#"{"id":"X","title":"Dependent","status":"open","issue_type":"task","priority":1,"dependencies":[{"issue_id":"X","depends_on_id":"B","type":"blocks"}]}"#,
+            "\n",
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("issues.jsonl");
+        std::fs::write(&path, jsonl).expect("write issues");
+
+        let from_file = load_issues_from_file(&path).expect("load issues");
+        let from_text = parse_issues_from_text(jsonl).expect("parse issues");
+        for issues in [&from_file, &from_text] {
+            let ids: Vec<&str> = issues.iter().map(|issue| issue.id.as_str()).collect();
+            assert_eq!(ids, ["B", "X"]);
+            assert_eq!(issues[0].updated_at, issues[0].created_at);
+            let graph = crate::analysis::graph::IssueGraph::build(issues);
+            assert_eq!(graph.actionable_ids(), ["B"]);
+            assert_eq!(graph.open_blockers("X"), ["B"]);
+        }
     }
 
     #[test]

@@ -350,6 +350,22 @@ impl Issue {
 
         Ok(())
     }
+
+    /// Raise an `updated_at` that precedes `created_at` to `created_at`, the
+    /// repair `br` applies to every row it imports (a writer with a skewed
+    /// clock leaves such rows in exports). The JSONL loaders call this before
+    /// [`Self::validate`], so the row loads as `br` sees it instead of being
+    /// dropped, which would also drop the blocking edges to it (#42). Rows
+    /// read from `br`'s SQLite database were repaired when `br` imported them
+    /// and are validated as stored, as before.
+    /// `closed_at` is left alone: `br` refuses a close before creation too.
+    pub fn repair_timestamps(&mut self) {
+        if let (Some(created_at), Some(updated_at)) = (self.created_at, self.updated_at)
+            && updated_at < created_at
+        {
+            self.updated_at = Some(created_at);
+        }
+    }
 }
 
 /// Quote a value for POSIX shells only when it holds characters outside the
@@ -954,6 +970,45 @@ mod tests {
         };
 
         assert!(issue.validate().is_ok());
+    }
+
+    #[test]
+    fn repair_timestamps_raises_updated_at_to_created_at_like_br() {
+        let issue = Issue {
+            id: "B".to_string(),
+            title: "Blocker".to_string(),
+            issue_type: "task".to_string(),
+            status: "open".to_string(),
+            created_at: ts("2026-03-12T13:00:00Z"),
+            updated_at: ts("2026-03-12T11:41:23Z"),
+            ..Default::default()
+        };
+
+        let mut repaired = issue.clone();
+        repaired.repair_timestamps();
+        assert_eq!(repaired.updated_at, ts("2026-03-12T13:00:00Z"));
+        assert!(repaired.validate().is_ok());
+
+        // An updated_at at or after creation is kept as it is.
+        for later in ["2026-03-12T13:00:00Z", "2026-03-12T14:00:00Z"] {
+            let mut kept = Issue {
+                updated_at: ts(later),
+                ..issue.clone()
+            };
+            kept.repair_timestamps();
+            assert_eq!(kept.updated_at, ts(later));
+        }
+
+        // A close before creation is not repaired: br refuses it as well.
+        let mut closed_early = Issue {
+            status: "closed".to_string(),
+            updated_at: ts("2026-03-12T13:30:00Z"),
+            closed_at: ts("2026-03-12T12:00:00Z"),
+            ..issue
+        };
+        closed_early.repair_timestamps();
+        assert_eq!(closed_early.closed_at, ts("2026-03-12T12:00:00Z"));
+        assert!(closed_early.validate().is_err());
     }
 
     // -- Sprint tests --

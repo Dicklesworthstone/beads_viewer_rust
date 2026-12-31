@@ -282,6 +282,53 @@ fn e2e_robot_next() {
     assert!(validate_fields(&json, &["id", "title", "score"], "").is_empty());
 }
 
+/// #42: a blocker whose `updated_at` precedes its `created_at` (a skewed
+/// writer clock) loads the way `br` imports it, with `updated_at` raised to
+/// `created_at`. The two-row case from the report: only B's update time
+/// differs between the runs, and both must offer B, never its dependent X.
+#[test]
+fn e2e_robot_next_keeps_dependent_of_clock_skewed_blocker_blocked() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("issues.jsonl");
+    for updated in ["13:01:00", "11:41:23"] {
+        let jsonl = format!(
+            concat!(
+                r#"{{"id":"B","title":"Blocker","status":"open","issue_type":"task","priority":1,"created_at":"2026-03-12T13:00:00Z","updated_at":"2026-03-12T{}Z"}}"#,
+                "\n",
+                r#"{{"id":"X","title":"Dependent","status":"open","issue_type":"task","priority":1,"dependencies":[{{"issue_id":"X","depends_on_id":"B","type":"blocks"}}]}}"#,
+                "\n",
+            ),
+            updated
+        );
+        fs::write(&path, jsonl).expect("write issues");
+        let output = run_robot_raw(
+            &["--robot-next", "--check-consistency", "--format", "json"],
+            path.to_str().expect("utf-8 temp path"),
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "updated_at {updated}: exit {:?}\nstdout: {stdout}\nstderr: {stderr}",
+            output.status.code()
+        );
+        let json: Value = serde_json::from_str(stdout.trim()).expect("robot-next JSON");
+        assert_eq!(json["id"], "B", "updated_at {updated}: {json}");
+        assert_eq!(
+            json["claim_command"], "br update B --claim",
+            "updated_at {updated}"
+        );
+        assert_eq!(
+            json["source_provenance"]["selected"]["issue_count"], 2,
+            "updated_at {updated}: both rows must load: {json}"
+        );
+        assert!(
+            !stderr.contains("skipping invalid issue"),
+            "updated_at {updated}: no row may be skipped: {stderr}"
+        );
+    }
+}
+
 #[test]
 fn e2e_robot_overview() {
     let json = run_robot(&["--robot-overview"], FIXTURE);
